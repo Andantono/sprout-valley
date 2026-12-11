@@ -66,6 +66,7 @@ from .quests import (
     festival_on,
 )
 from .schedule import Crafting, RECIPES, Scheduler
+from .codex import Collection
 from .ui import (
     ContainerUI,
     HUD,
@@ -220,6 +221,18 @@ class Particles:
 # --------------------------------------------------------------------------
 # 游戏状态机
 # --------------------------------------------------------------------------
+# 图鉴分类页：(中文名, 英文名, 内部类别 key)
+CODEX_PAGES = [
+    ("作物", "Crops", "crop"),
+    ("矿物", "Ores", "mineral"),
+    ("鱼类", "Fish", "fish"),
+    ("采集", "Forage", "forage"),
+    ("料理", "Food", "food"),
+    ("工具", "Tools", "tool"),
+    ("村民", "Villagers", "npc"),
+]
+
+
 class Scene:
     TITLE = "title"
     PLAY = "play"
@@ -232,6 +245,7 @@ class Scene:
     MINIMAP = "minimap"
     QUESTS = "quests"
     CRAFT = "craft"
+    CODEX = "codex"
 
 
 class Game:
@@ -326,6 +340,8 @@ class Game:
         self.crafting = Crafting()
         self.craft_sel = 0
         self.craft_station = ""
+        self.collection = Collection()
+        self.codex_page = 0
         self.summon_slimes()
 
     # ------------------------------------------------------------------
@@ -455,6 +471,15 @@ class Game:
                 self.craft_selected()
             return
 
+        if self.scene == Scene.CODEX:
+            if key in (pygame.K_ESCAPE, pygame.K_c):
+                self.scene = Scene.PLAY
+            elif key in (pygame.K_LEFT, pygame.K_a):
+                self.codex_page = max(0, self.codex_page - 1)
+            elif key in (pygame.K_RIGHT, pygame.K_d):
+                self.codex_page = min(len(CODEX_PAGES) - 1, self.codex_page + 1)
+            return
+
         if self.scene == Scene.INVENTORY:
             if key in (pygame.K_ESCAPE, pygame.K_i, pygame.K_TAB):
                 self.scene = Scene.PLAY
@@ -482,6 +507,9 @@ class Game:
             elif key == pygame.K_j:
                 self.open_quests_panel()
             elif key == pygame.K_c:
+                self.scene = Scene.CODEX
+                self.codex_page = 0
+            elif key == pygame.K_k:
                 self.scene = Scene.CRAFT
                 self.craft_sel = 0
             elif key == pygame.K_e:
@@ -514,7 +542,8 @@ class Game:
             self.start_new_game()
         elif action == "continue":
             if load_game(self.player, self.clock_sys, self.worlds,
-                           quests=self.quests, achievements=self.achievements):
+                           quests=self.quests, achievements=self.achievements,
+                           collection=self.collection):
                 self.world_key = "farm"
                 self.world = self.worlds["farm"]
                 wx, wy = self.world.spawn
@@ -534,7 +563,8 @@ class Game:
             self.scene = Scene.PLAY
         elif action == "save":
             save_game(self.player, self.clock_sys, self.worlds,
-                          quests=self.quests, achievements=self.achievements)
+                          quests=self.quests, achievements=self.achievements,
+                          collection=self.collection)
             self.notify("已保存 · Saved")
             self.scene = Scene.PLAY
         elif action == "title":
@@ -567,6 +597,7 @@ class Game:
         from .systems import DialogueLine
         p = self.player
         npc.talked_today = True
+        self.collection.note_npc(npc.key)
 
         # 1. 是否有该 NPC 的任务可交付
         for q in self.quests.available_npc_quests(npc.key):
@@ -711,6 +742,7 @@ class Game:
         if plot and plot.crop:
             res = harvest_plot(p, self.world, plot)
             if res.ok:
+                self.collection.note_harvest(plot.crop or "")
                 self.audio.play(res.sound or "harvest")
                 self.particles.burst(p.x, p.y - 8, res.particles or "sparkle", None)
                 self.notify(res.message)
@@ -814,6 +846,7 @@ class Game:
                 return
             p.gold -= price
             p.add_item(key, 1)
+            self.collection.note_item(key)
             if key in TOOLS:
                 # 工具自动装入快捷栏
                 for i, h in enumerate(p.hotbar):
@@ -977,6 +1010,7 @@ class Game:
             elif ev.startswith("caught:"):
                 key = ev.split(":", 1)[1]
                 p.add_item(key, 1)
+                self.collection.note_caught(key)
                 p.stats["caught"] += 1
                 p.gain_exp(14)
                 self.audio.play("harvest")
@@ -1002,6 +1036,8 @@ class Game:
         tool = self.player.use_tool()
         res = Interaction.use_tool(self.player, self.world, tx, ty, tool)
         if res.ok:
+            for k in self.player.inventory:
+                self.collection.note_item(k)
             self.audio.play(res.sound or "click")
             if res.particles:
                 self.particles.burst(tx * TILE + 8, ty * TILE + 4,
@@ -1095,6 +1131,8 @@ class Game:
             self.draw_quests(s)
         elif self.scene == Scene.CRAFT:
             self.draw_craft(s)
+        elif self.scene == Scene.CODEX:
+            self.draw_codex(s)
         elif self.scene == Scene.DAY_END:
             self.draw_day_end(s)
 
@@ -1474,6 +1512,79 @@ class Game:
         else:
             self.audio.play("error")
             self.notify(why, 1.6)
+
+    def draw_codex(self, s: pygame.Surface) -> None:
+        """图鉴：分类展示收集进度。"""
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill((24, 20, 28, 140))
+        s.blit(overlay, (0, 0))
+
+        w, h = 660, 440
+        r = pygame.Rect(BASE_W // 2 - w // 2, max(16, BASE_H // 2 - h // 2), w, h)
+        panel(s, r, PALETTE["paper"], 248, PALETTE["ink"], 210,
+              accent=PALETTE["gold"])
+
+        cat_cn, cat_en, category = CODEX_PAGES[self.codex_page]
+        y = rule_title(s, r.x + 26, r.y + 18, "图鉴", "Codex", 19)
+        if category == "npc":
+            got = len(self.collection.seen_npcs)
+            total = len(NPC_DEFS)
+        else:
+            got, total = self.collection.progress(category)
+        draw_mixed(s, f"{got}/{total} 已收集", (r.right - 26, r.y + 26), 12,
+                   PALETTE["ink_soft"], PALETTE["gold"], align="right")
+        divider(s, r.x + 26, y, r.right - 26)
+
+        # 分类标签
+        tabs_y = y + 10
+        for i, (cn, en, _c) in enumerate(CODEX_PAGES):
+            tr = pygame.Rect(r.x + 26 + i * 78, tabs_y, 72, 22)
+            sel = (i == self.codex_page)
+            panel(s, tr, PALETTE["paper"] if sel else PALETTE["paper_warm"],
+                  240, PALETTE["ink"], 190 if sel else 80, radius=2, shadow=False)
+            draw_mixed(s, cn, (tr.centerx, tr.y + 3), 12,
+                       PALETTE["ink"] if sel else PALETTE["ink_soft"],
+                       align="center")
+
+        # 条目
+        list_y = tabs_y + 34
+        if category == "npc":
+            entries = [(k, k in self.collection.seen_npcs) for k in
+                       [d.key for d in NPC_DEFS]]
+        else:
+            entries = self.collection.category_list(category)
+
+        cols = 2
+        per_col = max(1, (len(entries) + cols - 1) // cols)
+        for i, (key, has) in enumerate(entries):
+            col = i // per_col
+            row = i % per_col
+            ex = r.x + 26 + col * (w - 60) // cols
+            ey = list_y + row * 26
+            if ey > r.bottom - 46:
+                break
+            item = ITEMS.get(key)
+            if item:
+                label = f"{item.name_cn} {item.name_en}"
+            else:
+                d = next((x for x in NPC_DEFS if x.key == key), None)
+                label = f"{d.name_cn} {d.name_en}" if d else key
+            if has:
+                icon = CACHE.icons.get(key)
+                if icon:
+                    s.blit(icon, (ex, ey - 2))
+                draw_mixed(s, label, (ex + 20, ey), 12, PALETTE["ink"])
+            else:
+                # 未获得：显示剪影与问号
+                pygame.draw.circle(s, PALETTE["paper_dim"],
+                                   (ex + 7, ey + 6), 6, 1)
+                draw_mixed(s, "?", (ex + 4, ey - 1), 12,
+                           PALETTE["paper_dim"], align="left")
+                draw_mixed(s, "？？？", (ex + 20, ey), 12, PALETTE["paper_dim"])
+
+        draw_mixed(s, "←→ 切换分类　C / ESC 关闭",
+                   (r.centerx, r.bottom - 26), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
 
     def draw_craft(self, s: pygame.Surface) -> None:
         """制作面板。"""

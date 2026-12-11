@@ -708,7 +708,8 @@ def advance_day(worlds: Dict[str, World], player: Player, clock: Clock,
 # 存档
 # --------------------------------------------------------------------------
 def save_game(player: Player, clock: Clock, worlds: Dict[str, World],
-              slot: int = 0, quests=None, achievements=None) -> str:
+              slot: int = 0, quests=None, achievements=None,
+              collection=None) -> str:
     os.makedirs(SAVE_DIR, exist_ok=True)
     path = os.path.join(SAVE_DIR, f"save_{slot}.json")
     data = {
@@ -733,6 +734,8 @@ def save_game(player: Player, clock: Clock, worlds: Dict[str, World],
         data["quests"] = quests.to_dict()
     if achievements is not None:
         data["achievements"] = achievements.to_dict()
+    if collection is not None:
+        data["collection"] = collection.to_dict()
     for key, w in worlds.items():
         data["worlds"][key] = {
             "objects": [
@@ -752,7 +755,8 @@ def save_game(player: Player, clock: Clock, worlds: Dict[str, World],
     return path
 
 def load_game(player: Player, clock: Clock, worlds: Dict[str, World],
-              slot: int = 0, quests=None, achievements=None) -> bool:
+              slot: int = 0, quests=None, achievements=None,
+              collection=None) -> bool:
     path = os.path.join(SAVE_DIR, f"save_{slot}.json")
     if not os.path.exists(path):
         return False
@@ -804,6 +808,8 @@ def load_game(player: Player, clock: Clock, worlds: Dict[str, World],
         quests.from_dict(data["quests"])
     if achievements is not None and "achievements" in data:
         achievements.from_dict(data["achievements"])
+    if collection is not None and "collection" in data:
+        collection.from_dict(data["collection"])
     return True
 
 

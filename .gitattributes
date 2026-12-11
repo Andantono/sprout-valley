@@ -1,0 +1,12 @@
+# 统一换行符：Windows 用 CRLF，其余平台用 LF
+*.py    text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.json  text eol=lf
+*.bat   text eol=crlf
+*.ps1   text eol=crlf
+
+# 二进制
+*.wav   binary
+*.png   binary
+*.ico   binary

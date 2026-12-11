@@ -53,11 +53,18 @@ class Clock:
 
     @property
     def phase(self) -> str:
-        return day_phase(self.minute)
+        # 24:00 之后视作深夜
+        m = self.minute % 1440
+        if self.minute >= 24 * 60:
+            return "late_night"
+        return day_phase(m)
 
     @property
     def clock_text(self) -> str:
-        m = int(self.minute) % 1440
+        m = int(self.minute)
+        if m >= 24 * 60:
+            m = 0
+        m %= 1440
         return f"{m // 60:02d}:{m % 60:02d}"
 
     @property

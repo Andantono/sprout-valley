@@ -98,10 +98,29 @@ FONTS = FontBook()
 
 
 def is_cjk(ch: str) -> bool:
+    """判断字符是否应由中文字体渲染。
+
+    除了 CJK 汉字与全角标点，还包含那些拉丁衬线字体（Georgia / Times）
+    往往缺失的符号——箭头、对勾、星号、书名号等，避免渲染成方框（tofu）。
+    """
     o = ord(ch)
-    return (0x3000 <= o <= 0x303F or 0x3400 <= o <= 0x4DBF
+    if (0x3000 <= o <= 0x303F or 0x3400 <= o <= 0x4DBF
             or 0x4E00 <= o <= 0x9FFF or 0xF900 <= o <= 0xFAFF
-            or 0xFF00 <= o <= 0xFFEF)
+            or 0xFF00 <= o <= 0xFFEF):
+        return True
+    return ch in _EXTRA_CJK_GLYPHS
+
+
+# 拉丁衬线字体缺失、但中文/符号字体具备的字形
+_EXTRA_CJK_GLYPHS = set(
+    "↑↓←→↔⇅"          # 箭头
+    "✓✔✗✘"            # 对勾 / 叉
+    "★☆●○◆◇■□▪▫"     # 星形与几何
+    "「」『』【】〔〕"     # 角括号
+    "《》〈〉"           # 书名号
+    "—–…～～"          # 破折号与省略号
+    "※⇒⟶"              # 其它符号
+)
 
 
 def draw_mixed(dest: pygame.Surface, text: str, pos: Tuple[int, int],

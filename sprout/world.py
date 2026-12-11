@@ -99,6 +99,9 @@ class World:
         self.warp: Dict[Tuple[int, int], str] = {}     # 传送点 -> 目标地图
         self.interiors: Dict[str, "World"] = {}        # 室内地图
         self.building_doors: Dict[Tuple[int, int], str] = {}
+        # 从室内走出时返回的地点
+        self.return_to: str = ""
+        self.return_pos: Tuple[int, int] = (0, 0)
 
     # ---- 基础访问 ----
     def in_bounds(self, x: int, y: int) -> bool:
@@ -331,9 +334,19 @@ def gen_town(seed: int = 2) -> World:
     _rect_fill(w, 0, 12, 12, 20, Tile.PATH)
     _rect_fill(w, 48, 12, 52, 20, Tile.PATH)
 
-    # 广场（石板）
-    for y in range(16, 28):
-        for x in range(24, 36):
+    # 广场（石板铺装）——边缘做不规则过渡，避免生硬的矩形
+    rng_p = random.Random(991)
+    for y in range(15, 29):
+        for x in range(23, 37):
+            # 距离中心的归一化距离，越靠边越可能保持草地
+            dx = (x - 30) / 7.0
+            dy = (y - 22) / 7.0
+            d = math.hypot(dx, dy)
+            if d > 1.25:
+                continue
+            edge = d > 0.72
+            if edge and rng_p.random() < (d - 0.72) / 0.53 * 0.85:
+                continue          # 边缘留出草地斑块
             w.set_tile(x, y, int(Tile.STONE))
 
     # 河流（底部）+ 桥
@@ -377,8 +390,8 @@ def gen_town(seed: int = 2) -> World:
     for lx, ly in [(26, 19), (33, 19), (27, 26), (32, 26), (30, 8), (30, 36)]:
         w.add(Object("lamp", lx, ly, solid=False))
 
-    # 篝火（广场中心）
-    w.add(Object("campfire", 30, 22, solid=False))
+    # 篝火（广场东侧，避免被站在中心的玩家遮挡）
+    w.add(Object("campfire", 33, 20, solid=False))
 
     # 传送
     w.warp[(30, 3)] = "farm"
@@ -504,7 +517,9 @@ def build_worlds() -> Dict[str, World]:
     }
 
 
-def _base_interior(key: str, cn: str, en: str, w: int, h: int) -> World:
+def _base_interior(key: str, cn: str, en: str, w: int, h: int,
+                   exit_to: str = "farm", exit_x: int = 0,
+                   exit_y: int = 0) -> World:
     md = MapDef(key, cn, en, w, h, "interior", music="bgm_spring_day")
     world = World(md)
     for y in range(h):
@@ -517,43 +532,55 @@ def _base_interior(key: str, cn: str, en: str, w: int, h: int) -> World:
     for y in range(h):
         world.set_tile(0, y, int(Tile.WALL))
         world.set_tile(w - 1, y, int(Tile.WALL))
-    # 出口
+    # 出口（底边中间）
     world.set_tile(w // 2, h - 1, int(Tile.PATH))
     world.spawn = (w // 2, h - 2)
+    # 记录返回地点，供走出室内时使用
+    world.return_to = exit_to
+    world.return_pos = (exit_x, exit_y)
     return world
 
 
 def gen_interior_house() -> World:
-    world = _base_interior("farm_house", "穗谷农舍", "Farm House", 18, 13)
+    world = _base_interior("farm_house", "穗谷农舍", "Farm House", 18, 13,
+                       exit_to="farm", exit_x=10, exit_y=11)
     world.add(Object("chest", 4, 4, solid=False))
     world.add(Object("sign", 13, 4, solid=False, data={"text": "床铺"}))
     world.add(Object("lamp", 2, 8, solid=False))
+    # 床：与 sign 同格，玩家站在旁边按 E 即可睡觉
+    world.add(Object("bed", 13, 4, solid=False,
+                     data={"label": "睡觉 Sleep", "sub": "Rest"}))
+    world.add(Object("furnace", 5, 4, solid=False))
     return world
 
 
 def gen_interior_store() -> World:
-    world = _base_interior("store", "谷仓杂货铺", "General Store", 20, 13)
+    world = _base_interior("store", "谷仓杂货铺", "General Store", 20, 13,
+                       exit_to="town", exit_x=10, exit_y=12)
     world.add(Object("shelf", 4, 3, solid=False))
     world.add(Object("shelf", 15, 3, solid=False))
     return world
 
 
 def gen_interior_workshop() -> World:
-    world = _base_interior("workshop", "老栓工坊", "Workshop", 18, 13)
+    world = _base_interior("workshop", "老栓工坊", "Workshop", 18, 13,
+                       exit_to="town", exit_x=44, exit_y=10)
     world.add(Object("furnace", 5, 4, solid=False))
     world.add(Object("shelf", 12, 4, solid=False))
     return world
 
 
 def gen_interior_cottage() -> World:
-    world = _base_interior("cottage", "洛的小屋", "Luo's Cottage", 18, 13)
+    world = _base_interior("cottage", "洛的小屋", "Luo's Cottage", 18, 13,
+                       exit_to="town", exit_x=52, exit_y=18)
     world.add(Object("shelf", 5, 4, solid=False))
     world.add(Object("lamp", 12, 4, solid=False))
     return world
 
 
 def gen_interior_teahouse() -> World:
-    world = _base_interior("teahouse", "茶屋", "Tea House", 20, 13)
+    world = _base_interior("teahouse", "茶屋", "Tea House", 20, 13,
+                       exit_to="town", exit_x=14, exit_y=32)
     world.add(Object("shelf", 5, 3, solid=False))
     world.add(Object("shelf", 14, 3, solid=False))
     return world

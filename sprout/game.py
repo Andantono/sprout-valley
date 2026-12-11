@@ -373,16 +373,29 @@ class Game:
     # ------------------------------------------------------------------
     # 场景切换
     # ------------------------------------------------------------------
-    def goto(self, key: str) -> None:
+    def goto(self, key: str, at: Optional[Tuple[int, int]] = None) -> None:
+        """切换地图。at 指定目标地图中的瓦片坐标（用于从室内走回室外）。"""
         if key not in self.worlds:
             return
         self.world_key = key
         self.world = self.worlds[key]
-        wx, wy = self.world.spawn
-        self.player.x = wx * TILE + 8
-        self.player.y = wy * TILE + 8
+        if at is None:
+            wx, wy = self.world.spawn
+        else:
+            wx, wy = at
+        self.player.x = wx * TILE + TILE // 2
+        self.player.y = wy * TILE + TILE // 2
         self.summon_slimes()
         self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
+
+    def exit_interior(self) -> None:
+        """从室内场景走出，回到进入时的地图位置。"""
+        w = self.world
+        if w.return_to and w.return_to in self.worlds:
+            self.goto(w.return_to, at=w.return_pos)
+            self.notify("回到了外面 · Back Outside", 1.6)
+        else:
+            self.goto("farm")
 
     # ------------------------------------------------------------------
     # 事件
@@ -657,6 +670,12 @@ class Game:
             self.goto(door)
             return
 
+        # 2b. 室内出口：走出房间
+        if (self.world.md.kind == "interior" and tx == self.world.w // 2
+                and ty == self.world.h - 1):
+            self.exit_interior()
+            return
+
         # 3. 出货箱
         obj = self.world.object_at(tx, ty)
         if obj and obj.kind == "bin":
@@ -721,7 +740,7 @@ class Game:
 
         # 7. 睡觉
         if obj and obj.kind == "bed":
-            self.scene = Scene.SLEEP
+            self.sleep_transition()
             return
 
         # 8. 传送点
@@ -1170,6 +1189,8 @@ class Game:
             img = CACHE.props["sign"][0]
         elif o.kind == "lamp":
             img = CACHE.props["lamp"][0]
+        elif o.kind == "bed":
+            img = CACHE.props["bed"][0]
         elif o.kind == "campfire":
             img = CACHE.props["campfire"][int(self.frame / 12) % 2]
         elif o.kind == "house":
@@ -1579,8 +1600,16 @@ class Game:
         for i, a in enumerate(ACHIEVEMENTS[:4]):
             got = a.key in self.achievements.unlocked
             col = PALETTE["ink"] if got else PALETTE["paper_dim"]
-            draw_mixed(s, f"{'★' if got else '☆'} {a.name_cn}", (r.x + 34, ay),
-                       12, col, PALETTE["gold"])
+            # 用几何图形绘制星标，避免字体缺字形显示成方框
+            sx, sy = r.x + 34, ay + 3
+            if got:
+                pygame.draw.circle(s, PALETTE["gold"], (sx + 5, sy + 5), 5)
+                pygame.draw.circle(s, shade(PALETTE["gold"], 1.25),
+                                   (sx + 4, sy + 4), 2)
+            else:
+                pygame.draw.circle(s, PALETTE["paper_dim"], (sx + 5, sy + 5), 5,
+                                   1)
+            draw_mixed(s, a.name_cn, (r.x + 48, ay), 12, col, PALETTE["gold"])
             draw_mixed(s, a.name_en, (r.x + 168, ay + 2), 10,
                        PALETTE["ink_soft"], PALETTE["gold"])
             ay += 19

@@ -170,16 +170,29 @@ def tile_water(frame: int) -> pygame.Surface:
 
 
 def tile_stone() -> pygame.Surface:
+    """石板地：暖灰色石块铺装，用于广场。"""
     rng = random.Random(555)
     s = new_surface(TILE, TILE)
-    base = PALETTE["stone"]
+    base = (176, 172, 166)
     rect(s, 0, 0, TILE, TILE, base)
-    for _ in range(12):
+    # 石块缝隙
+    for y in (0, 8):
+        rect(s, 0, y, TILE, 1, shade(base, 0.86))
+    for x in (0, 8):
+        rect(s, x, 0, 1, TILE, shade(base, 0.9))
+    # 石块表面颗粒与高光
+    for _ in range(10):
         x, y = rng.randrange(TILE), rng.randrange(TILE)
-        px(s, x, y, shade(base, 0.85))
+        px(s, x, y, shade(base, 1.09))
     for _ in range(6):
         x, y = rng.randrange(TILE), rng.randrange(TILE)
-        px(s, x, y, shade(base, 1.1))
+        px(s, x, y, shade(base, 0.93))
+    # 每隔几块加一块暖色调石板，避免过于单调
+    if rng.random() < 0.3:
+        for x in range(TILE):
+            for y in range(TILE):
+                if (x + y) % 3 == 0:
+                    px(s, x, y, mix(base, PALETTE["sand"], 0.18))
     return s
 
 
@@ -842,7 +855,33 @@ def make_sign() -> pygame.Surface:
     return s
 
 
+def make_bed() -> pygame.Surface:
+    """木床：床架 + 床垫 + 枕头 + 被褥。"""
+    s = new_surface(32, 28)
+    wood = PALETTE["wood"]
+    wood_d = PALETTE["wood_dark"]
+    # 床腿
+    rect(s, 2, 20, 3, 7, wood_d)
+    rect(s, 27, 20, 3, 7, wood_d)
+    # 床头板
+    rect(s, 1, 2, 4, 22, wood)
+    rect(s, 1, 2, 4, 1, shade(wood, 1.25))
+    # 床板
+    rect(s, 4, 16, 26, 6, wood)
+    # 床垫
+    rect(s, 5, 12, 24, 5, PALETTE["paper"])
+    # 被褥
+    rect(s, 10, 11, 19, 6, PALETTE["leaf"])
+    rect(s, 10, 11, 19, 1, PALETTE["leaf_pale"])
+    for x in range(12, 29, 4):
+        rect(s, x, 12, 1, 5, shade(PALETTE["leaf"], 0.86))
+    # 枕头
+    rect(s, 5, 11, 5, 4, PALETTE["paper_warm"])
+    rect(s, 5, 11, 5, 1, shade(PALETTE["paper_warm"], 1.1))
+    outline(s)
+    return s
 def make_lamp() -> pygame.Surface:
+    """路灯：细杆 + 暖色灯罩。"""
     s = new_surface(12, 26)
     rect(s, 5, 8, 2, 18, PALETTE["stone_dark"])
     ellipse(s, 6, 6, 4, 4, PALETTE["amber"])
@@ -1002,6 +1041,7 @@ class AssetCache:
         self.props["bin"] = [make_shipping_bin()]
         self.props["sign"] = [make_sign()]
         self.props["lamp"] = [make_lamp()]
+        self.props["bed"] = [make_bed()]
         self.props["campfire"] = [make_campfire(True), make_campfire(True)]
         self.props["house"] = [
             make_building(64, 56, PALETTE["rose"], PALETTE["paper_warm"]),

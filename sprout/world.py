@@ -1,0 +1,559 @@
+"""
+Sprout Valley · 世界生成与地图
+==============================
+采用 2.5D 表现：地面为正交瓦片，物件（树、建筑等）为立柱精灵，
+按 Y 轴深度排序绘制，从而产生纵深感。
+"""
+
+from __future__ import annotations
+
+import enum
+import math
+import random
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import pygame
+
+from .config import CROPS, SEASONS, TILE
+
+
+class Tile(enum.IntEnum):
+    GRASS = 0
+    DIRT = 1
+    PATH = 2
+    WATER = 3
+    STONE = 4
+    SAND = 5
+    FLOOR = 6
+    WALL = 7
+    FARMLAND = 8
+    FARMLAND_WET = 9
+
+
+WALKABLE = {
+    Tile.GRASS, Tile.DIRT, Tile.PATH, Tile.SAND, Tile.FLOOR,
+    Tile.FARMLAND, Tile.FARMLAND_WET, Tile.STONE,
+}
+NON_WALKABLE = {Tile.WATER, Tile.WALL}
+
+
+@dataclass
+class Object:
+    """场景物件（树、石头、建筑、箱子…）。"""
+    kind: str
+    x: int
+    y: int
+    variant: int = 0
+    solid: bool = True
+    hp: int = 0
+    data: Dict = field(default_factory=dict)
+    growth: int = 0            # 作物/树成长阶段
+    watered: bool = False
+    harvest_ready: bool = False
+    respawn_days: int = 0
+
+    @property
+    def depth(self) -> float:
+        """深度排序键（Y 越大越靠前）。"""
+        return self.y + 0.5
+
+
+@dataclass
+class FarmPlot:
+    """农田格（带作物状态）。"""
+    x: int
+    y: int
+    tilled: bool = False
+    watered: bool = False
+    crop: str = ""             # 作物 key
+    stage: int = 0
+    day_stage: int = 0         # 距离下次成长的天数
+    regrow: int = 0
+
+
+@dataclass
+class MapDef:
+    key: str
+    name_cn: str
+    name_en: str
+    w: int
+    h: int
+    kind: str                  # farm / town / mine / wild
+    music: str = "bgm_spring_day"
+
+
+class World:
+    """单张地图。"""
+
+    def __init__(self, md: MapDef) -> None:
+        self.md = md
+        self.w = md.w
+        self.h = md.h
+        self.tiles: List[List[int]] = [
+            [int(Tile.GRASS)] * md.w for _ in range(md.h)
+        ]
+        self.objects: List[Object] = []
+        self.plots: Dict[Tuple[int, int], FarmPlot] = {}
+        self.spawn: Tuple[int, int] = (md.w // 2, md.h // 2)
+        self.warp: Dict[Tuple[int, int], str] = {}     # 传送点 -> 目标地图
+        self.interiors: Dict[str, "World"] = {}        # 室内地图
+        self.building_doors: Dict[Tuple[int, int], str] = {}
+
+    # ---- 基础访问 ----
+    def in_bounds(self, x: int, y: int) -> bool:
+        return 0 <= x < self.w and 0 <= y < self.h
+
+    def tile(self, x: int, y: int) -> int:
+        if not self.in_bounds(x, y):
+            return int(Tile.WATER)
+        return self.tiles[y][x]
+
+    def set_tile(self, x: int, y: int, t: int) -> None:
+        if self.in_bounds(x, y):
+            self.tiles[y][x] = t
+
+    def walkable(self, x: int, y: int) -> bool:
+        t = self.tile(x, y)
+        if int(t) not in WALKABLE:
+            return False
+        # 物件阻挡
+        for o in self.objects:
+            if o.x == x and o.y == y and o.solid:
+                return False
+        return True
+
+    def object_at(self, x: int, y: int) -> Optional[Object]:
+        for o in self.objects:
+            if o.x == x and o.y == y:
+                return o
+        return None
+
+    def plot_at(self, x: int, y: int) -> Optional[FarmPlot]:
+        return self.plots.get((x, y))
+
+    def add(self, obj: Object) -> Object:
+        self.objects.append(obj)
+        return obj
+
+    def remove(self, obj: Object) -> None:
+        if obj in self.objects:
+            self.objects.remove(obj)
+
+    # ---- 绘制 ----
+    def draw_ground(self, surf: pygame.Surface, cam_x: int, cam_y: int,
+                    tiles: Dict[str, List], view_w: int, view_h: int,
+                    season: str, frame: int) -> None:
+        """绘制地面瓦片层。"""
+        x0 = max(0, cam_x // TILE)
+        y0 = max(0, cam_y // TILE)
+        x1 = min(self.w, (cam_x + view_w) // TILE + 1)
+        y1 = min(self.h, (cam_y + view_h) // TILE + 1)
+
+        grass_key = f"grass_{season}"
+        for ty in range(y0, y1):
+            row = self.tiles[ty]
+            for tx in range(x0, x1):
+                t = row[tx]
+                if t == Tile.GRASS:
+                    variants = tiles.get(grass_key) or tiles["grass_spring"]
+                    img = variants[(tx * 7 + ty * 13) % len(variants)]
+                elif t == Tile.WATER:
+                    variants = tiles["water"]
+                    # 所有水格共用同一相位，避免出现棋盘格接缝
+                    img = variants[(int(frame / 8)) % len(variants)]
+                elif t == Tile.DIRT:
+                    img = tiles["dirt"][0]
+                elif t == Tile.PATH:
+                    img = tiles["path"][0]
+                elif t == Tile.STONE:
+                    img = tiles["stone"][0]
+                elif t == Tile.SAND:
+                    img = tiles["sand"][0]
+                elif t == Tile.FLOOR:
+                    img = tiles["floor"][0]
+                elif t == Tile.WALL:
+                    img = tiles["wall"][0]
+                elif t == Tile.FARMLAND:
+                    img = tiles["farmland_dry"][0]
+                elif t == Tile.FARMLAND_WET:
+                    img = tiles["farmland_wet"][0]
+                else:
+                    img = tiles["dirt"][0]
+                surf.blit(img, (tx * TILE - cam_x, ty * TILE - cam_y))
+
+    def draw_plots(self, surf: pygame.Surface, cam_x: int, cam_y: int,
+                   crop_art: Dict[str, List], view_w: int, view_h: int) -> None:
+        """绘制农田作物（按阶段）。"""
+        x0 = max(0, cam_x // TILE)
+        y0 = max(0, cam_y // TILE)
+        x1 = min(self.w, (cam_x + view_w) // TILE + 1)
+        y1 = min(self.h, (cam_y + view_h) // TILE + 1)
+        for (px_, py_), plot in self.plots.items():
+            if not (x0 <= px_ <= x1 and y0 <= py_ <= y1):
+                continue
+            if plot.crop:
+                cd = CROPS.get(plot.crop)
+                if cd:
+                    stage = min(plot.stage, cd.stages - 1)
+                    art = crop_art.get(plot.crop)
+                    if art:
+                        surf.blit(art[stage], (px_ * TILE - cam_x, py_ * TILE - cam_y))
+
+
+# --------------------------------------------------------------------------
+# 地图生成
+# --------------------------------------------------------------------------
+def _rect_fill(w: World, x0: int, y0: int, x1: int, y1: int, t: int) -> None:
+    for y in range(max(0, y0), min(w.h, y1)):
+        for x in range(max(0, x0), min(w.w, x1)):
+            w.set_tile(x, y, int(t))
+
+
+def gen_farm(seed: int = 1) -> World:
+    """玩家农场：开阔草地 + 湖泊 + 树林 + 田地预留。"""
+    rng = random.Random(seed)
+    md = MapDef("farm", "穗谷农场", "Sprout Farm", 60, 44, "farm")
+    w = World(md)
+
+    # 草地基底（带草簇装饰）
+    for y in range(w.h):
+        for x in range(w.w):
+            w.tiles[y][x] = int(Tile.GRASS)
+
+    # 小路：贯穿东西
+    _rect_fill(w, 0, 22, w.w, 25, Tile.PATH)
+    # 小路向下分支
+    _rect_fill(w, 28, 25, 31, w.h, Tile.PATH)
+
+    # 湖泊（右上方）
+    for y in range(4, 16):
+        for x in range(40, 55):
+            dx = (x - 47) / 7.0
+            dy = (y - 10) / 6.0
+            if dx * dx + dy * dy < 1.0:
+                w.set_tile(x, y, int(Tile.WATER))
+    # 湖边沙地
+    for y in range(3, 18):
+        for x in range(38, 57):
+            if w.tile(x, y) == int(Tile.GRASS):
+                near = False
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        if w.tile(x + dx, y + dy) == int(Tile.WATER):
+                            near = True
+                if near and rng.random() < 0.5:
+                    w.set_tile(x, y, int(Tile.SAND))
+
+    # 森林（左下 & 上方）——避开农田区域 (18-30, 30-38)
+    def _free_farm(x: int, y: int) -> bool:
+        return 16 <= x <= 31 and 28 <= y <= 39
+
+    for _ in range(46):
+        x = rng.randrange(2, 22)
+        y = rng.randrange(28, w.h - 2)
+        if w.tile(x, y) == int(Tile.GRASS) and not _free_farm(x, y):
+            w.add(Object("tree", x, y, variant=rng.randrange(3)))
+    for _ in range(26):
+        x = rng.randrange(2, 30)
+        y = rng.randrange(2, 12)
+        if w.tile(x, y) == int(Tile.GRASS):
+            w.add(Object("tree", x, y, variant=rng.randrange(3)))
+
+    # 灌木与杂草
+    for _ in range(30):
+        x, y = rng.randrange(w.w), rng.randrange(w.h)
+        if (w.tile(x, y) == int(Tile.GRASS)
+                and w.object_at(x, y) is None and not _free_farm(x, y)):
+            w.add(Object("bush", x, y, variant=rng.randrange(2),
+                         solid=False, data={"berry": rng.random() < 0.4}))
+    for _ in range(40):
+        x, y = rng.randrange(w.w), rng.randrange(w.h)
+        if (w.tile(x, y) == int(Tile.GRASS)
+                and w.object_at(x, y) is None and not _free_farm(x, y)):
+            w.add(Object("weed", x, y, variant=rng.randrange(3), solid=False))
+
+    # 岩石
+    for _ in range(12):
+        x, y = rng.randrange(w.w), rng.randrange(w.h)
+        if (w.tile(x, y) == int(Tile.GRASS)
+                and w.object_at(x, y) is None and not _free_farm(x, y)):
+            w.add(Object("rock", x, y, variant=rng.randrange(2), hp=2))
+
+    # 建筑：农舍
+    hx, hy = 10, 8
+    w.add(Object("house", hx, hy, variant=0, solid=False,
+                 data={"label": "穗谷农舍", "sub": "Home"}))
+    w.building_doors[(hx, hy + 2)] = "farm_house"
+
+    # 商店（镇上）
+    # 出货箱
+    w.add(Object("bin", 32, 21, solid=False))
+    # 招牌
+    w.add(Object("sign", 29, 21, solid=False, data={"text": "穗谷农场"}))
+    # 路灯
+    for lx, ly in [(24, 22), (34, 22), (40, 24)]:
+        w.add(Object("lamp", lx, ly, solid=False))
+
+    # 田地区（南侧开垦，12x8 共 96 格）
+    for ty in range(30, 38):
+        for tx in range(18, 30):
+            w.plots[(tx, ty)] = FarmPlot(tx, ty)
+
+    # 农田边界围栏（视觉标识）
+    for tx in range(17, 31):
+        w.add(Object("fence", tx, 29, solid=False))
+        w.add(Object("fence", tx, 38, solid=False))
+    for ty in range(29, 39):
+        w.add(Object("fence", 17, ty, solid=False))
+        w.add(Object("fence", 30, ty, solid=False))
+
+    # 传送：农场 -> 镇上
+    w.warp[(29, 42)] = "town"
+    w.spawn = (29, 23)
+    return w
+
+
+def gen_town(seed: int = 2) -> World:
+    """小镇：商店、工匠铺、民居、集市广场、码头。"""
+    rng = random.Random(seed)
+    md = MapDef("town", "穗谷镇", "Sprout Town", 64, 46, "town",
+                music="bgm_town_day")
+    w = World(md)
+    for y in range(w.h):
+        for x in range(w.w):
+            w.tiles[y][x] = int(Tile.GRASS)
+
+    # 十字主路
+    _rect_fill(w, 0, 20, w.w, 24, Tile.PATH)
+    _rect_fill(w, 28, 0, 32, w.h, Tile.PATH)
+    # 支路
+    _rect_fill(w, 0, 12, 12, 20, Tile.PATH)
+    _rect_fill(w, 48, 12, 52, 20, Tile.PATH)
+
+    # 广场（石板）
+    for y in range(16, 28):
+        for x in range(24, 36):
+            w.set_tile(x, y, int(Tile.STONE))
+
+    # 河流（底部）+ 桥
+    for y in range(38, w.h):
+        for x in range(w.w):
+            w.set_tile(x, y, int(Tile.WATER))
+    _rect_fill(w, 27, 38, 33, 42, Tile.PATH)
+    for bx in range(28, 33):
+        w.add(Object("fence", bx, 39, solid=False))
+
+    # 建筑
+    w.add(Object("shop", 10, 10, variant=0, solid=False,
+                 data={"label": "谷仓杂货铺", "sub": "General Store",
+                       "shop": "general"}))
+    w.building_doors[(10, 11)] = "store"
+    w.add(Object("house", 44, 8, variant=1, solid=False,
+                 data={"label": "老栓工坊", "sub": "Workshop"}))
+    w.building_doors[(44, 9)] = "workshop"
+    w.add(Object("house", 52, 16, variant=2, solid=False,
+                 data={"label": "洛的小屋", "sub": "Luo's Cottage"}))
+    w.building_doors[(52, 17)] = "cottage"
+    w.add(Object("house", 14, 30, variant=0, solid=False,
+                 data={"label": "茶屋", "sub": "Tea House"}))
+    w.building_doors[(14, 31)] = "teahouse"
+
+    # 装饰
+    for _ in range(22):
+        x, y = rng.randrange(w.w), rng.randrange(w.h)
+        if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
+            w.add(Object("bush", x, y, variant=rng.randrange(2), solid=False))
+    for _ in range(16):
+        x, y = rng.randrange(w.w), rng.randrange(w.h)
+        if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
+            w.add(Object("tree", x, y, variant=rng.randrange(3)))
+    for _ in range(18):
+        x, y = rng.randrange(w.w), rng.randrange(w.h)
+        if w.tile(x, y) == int(Tile.STONE) or w.tile(x, y) == int(Tile.PATH):
+            continue
+        if w.object_at(x, y) is None:
+            w.add(Object("weed", x, y, variant=rng.randrange(3), solid=False))
+    for lx, ly in [(26, 19), (33, 19), (27, 26), (32, 26), (30, 8), (30, 36)]:
+        w.add(Object("lamp", lx, ly, solid=False))
+
+    # 篝火（广场中心）
+    w.add(Object("campfire", 30, 22, solid=False))
+
+    # 传送
+    w.warp[(30, 3)] = "farm"
+    w.warp[(30, 44)] = "wild"
+    w.spawn = (30, 12)
+    return w
+
+
+def gen_wild(seed: int = 3) -> World:
+    """荒野：树林、矿石、采集点，通往矿洞。"""
+    rng = random.Random(seed)
+    md = MapDef("wild", "穗谷荒野", "The Wilds", 56, 46, "wild",
+                music="bgm_spring_day")
+    w = World(md)
+    for y in range(w.h):
+        for x in range(w.w):
+            w.tiles[y][x] = int(Tile.GRASS)
+
+    # 溪流
+    for y in range(w.h):
+        x = 8 + int(math.sin(y * 0.16) * 4)
+        w.set_tile(x, y, int(Tile.WATER))
+        w.set_tile(x + 1, y, int(Tile.WATER))
+
+    for _ in range(70):
+        x, y = rng.randrange(2, w.w - 2), rng.randrange(2, w.h - 2)
+        if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
+            w.add(Object("tree", x, y, variant=rng.randrange(3)))
+    for _ in range(40):
+        x, y = rng.randrange(2, w.w - 2), rng.randrange(2, w.h - 2)
+        if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
+            w.add(Object("bush", x, y, variant=rng.randrange(2), solid=False,
+                         data={"berry": rng.random() < 0.5}))
+    for _ in range(26):
+        x, y = rng.randrange(2, w.w - 2), rng.randrange(2, w.h - 2)
+        if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
+            w.add(Object("weed", x, y, variant=rng.randrange(3), solid=False))
+
+    # 矿石：越靠右下越稀有
+    ore_pool = ["rock_coal", "rock_copper", "rock_iron", "rock_gold",
+                "rock_quartz", "rock_amethyst", "rock_topaz",
+                "rock_emerald", "rock_diamond"]
+    for _ in range(34):
+        x, y = rng.randrange(2, w.w - 2), rng.randrange(2, w.h - 2)
+        if w.tile(x, y) != int(Tile.GRASS) or w.object_at(x, y) is not None:
+            continue
+        depth = (x + y) / float(w.w + w.h)
+        idx = min(len(ore_pool) - 1, int(depth * len(ore_pool) * 1.4))
+        kind = ore_pool[idx] if rng.random() < 0.62 else "rock"
+        w.add(Object(kind, x, y, variant=0, hp=3))
+
+    # 矿洞入口
+    w.add(Object("sign", 30, 8, solid=False, data={"text": "山洞口"}))
+    w.warp[(30, 6)] = "mine"
+    w.warp[(30, 40)] = "town"
+    w.spawn = (30, 10)
+    return w
+
+
+def gen_mine(seed: int = 4, depth: int = 1) -> World:
+    """矿洞：程序化洞穴，含矿石与史莱姆。"""
+    rng = random.Random(seed + depth * 97)
+    md = MapDef(f"mine{depth}", f"矿洞 {depth} 层", f"Mine Lv.{depth}",
+                44, 40, "mine", music="bgm_mine")
+    w = World(md)
+    for y in range(w.h):
+        for x in range(w.w):
+            w.tiles[y][x] = int(Tile.STONE)
+
+    # 挖掘出房间与通道
+    rooms = []
+    for _ in range(14):
+        rw = rng.randint(4, 8)
+        rh = rng.randint(3, 6)
+        rx = rng.randrange(2, w.w - rw - 2)
+        ry = rng.randrange(2, w.h - rh - 2)
+        rooms.append((rx, ry, rw, rh))
+        _rect_fill(w, rx, ry, rx + rw, ry + rh, Tile.GRASS)
+    # 房间之间连线
+    for i in range(1, len(rooms)):
+        ax, ay = rooms[i - 1][0] + rooms[i - 1][2] // 2, rooms[i - 1][1] + rooms[i - 1][3] // 2
+        bx, by = rooms[i][0] + rooms[i][2] // 2, rooms[i][1] + rooms[i][3] // 2
+        if rng.random() < 0.5:
+            _rect_fill(w, min(ax, bx), ay - 1, max(ax, bx) + 1, ay + 2, Tile.GRASS)
+        else:
+            _rect_fill(w, ax - 1, min(ay, by), ax + 2, max(ay, by) + 1, Tile.GRASS)
+
+    # 矿石
+    ore_pool = ["rock_coal", "rock_copper", "rock_iron", "rock_gold",
+                "rock_quartz", "rock_amethyst", "rock_topaz",
+                "rock_emerald", "rock_diamond"]
+    for _ in range(26 + depth * 6):
+        x, y = rng.randrange(1, w.w - 1), rng.randrange(1, w.h - 1)
+        if w.tile(x, y) != int(Tile.GRASS) or w.object_at(x, y) is not None:
+            continue
+        idx = min(len(ore_pool) - 1, int(rng.random() ** 1.6 * len(ore_pool)))
+        w.add(Object(ore_pool[idx], x, y, variant=0, hp=3))
+
+    # 宝箱
+    for _ in range(3):
+        x, y = rng.randrange(2, w.w - 2), rng.randrange(2, w.h - 2)
+        if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
+            w.add(Object("chest", x, y, solid=False))
+
+    w.spawn = (2, 2)
+    return w
+
+
+# --------------------------------------------------------------------------
+# 地图注册表
+# --------------------------------------------------------------------------
+def build_worlds() -> Dict[str, World]:
+    return {
+        "farm": gen_farm(),
+        "town": gen_town(),
+        "wild": gen_wild(),
+        "mine": gen_mine(),
+        "farm_house": gen_interior_house(),
+        "store": gen_interior_store(),
+        "workshop": gen_interior_workshop(),
+        "cottage": gen_interior_cottage(),
+        "teahouse": gen_interior_teahouse(),
+    }
+
+
+def _base_interior(key: str, cn: str, en: str, w: int, h: int) -> World:
+    md = MapDef(key, cn, en, w, h, "interior", music="bgm_spring_day")
+    world = World(md)
+    for y in range(h):
+        for x in range(w):
+            world.tiles[y][x] = int(Tile.FLOOR)
+    # 墙
+    for x in range(w):
+        world.set_tile(x, 0, int(Tile.WALL))
+        world.set_tile(x, h - 1, int(Tile.WALL))
+    for y in range(h):
+        world.set_tile(0, y, int(Tile.WALL))
+        world.set_tile(w - 1, y, int(Tile.WALL))
+    # 出口
+    world.set_tile(w // 2, h - 1, int(Tile.PATH))
+    world.spawn = (w // 2, h - 2)
+    return world
+
+
+def gen_interior_house() -> World:
+    world = _base_interior("farm_house", "穗谷农舍", "Farm House", 18, 13)
+    world.add(Object("chest", 4, 4, solid=False))
+    world.add(Object("sign", 13, 4, solid=False, data={"text": "床铺"}))
+    world.add(Object("lamp", 2, 8, solid=False))
+    return world
+
+
+def gen_interior_store() -> World:
+    world = _base_interior("store", "谷仓杂货铺", "General Store", 20, 13)
+    world.add(Object("shelf", 4, 3, solid=False))
+    world.add(Object("shelf", 15, 3, solid=False))
+    return world
+
+
+def gen_interior_workshop() -> World:
+    world = _base_interior("workshop", "老栓工坊", "Workshop", 18, 13)
+    world.add(Object("furnace", 5, 4, solid=False))
+    world.add(Object("shelf", 12, 4, solid=False))
+    return world
+
+
+def gen_interior_cottage() -> World:
+    world = _base_interior("cottage", "洛的小屋", "Luo's Cottage", 18, 13)
+    world.add(Object("shelf", 5, 4, solid=False))
+    world.add(Object("lamp", 12, 4, solid=False))
+    return world
+
+
+def gen_interior_teahouse() -> World:
+    world = _base_interior("teahouse", "茶屋", "Tea House", 20, 13)
+    world.add(Object("shelf", 5, 3, solid=False))
+    world.add(Object("shelf", 14, 3, solid=False))
+    return world

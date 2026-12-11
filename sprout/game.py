@@ -1,0 +1,1738 @@
+"""
+Sprout Valley · 主游戏
+======================
+游戏主循环、状态机、场景渲染、输入处理。
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import random
+import sys
+import time
+from typing import Dict, List, Optional, Tuple
+
+import pygame
+
+from . import art, ui
+from .config import (
+    BASE_H,
+    BASE_W,
+    CROPS,
+    DAY_END_MIN,
+    FPS,
+    ITEMS,
+    NPC_DEFS,
+    PALETTE,
+    SAVE_DIR,
+    SCALE,
+    SEASONS,
+    SEASON_TINT,
+    TILE,
+    TITLE,
+    TITLE_EN,
+    TOOLS,
+    WEATHER_CN,
+    mix,
+    shade,
+)
+from .art import CACHE, CROP_ART
+from .entities import NPC, Player, Slime, make_slime_frames
+from .systems import (
+    ActionResult,
+    Clock,
+    Fishing,
+    Interaction,
+    Shop,
+    Social,
+    WeatherFX,
+    advance_day,
+    forage_object,
+    harvest_plot,
+    has_save,
+    load_game,
+    save_game,
+    ship_items,
+)
+from .quests import (
+    ACHIEVEMENTS,
+    Achievements,
+    Festival,
+    FESTIVALS,
+    QuestLog,
+    QUEST_BY_KEY,
+    festival_gift,
+    festival_on,
+)
+from .schedule import Crafting, RECIPES, Scheduler
+from .ui import (
+    ContainerUI,
+    HUD,
+    Menu,
+    divider,
+    draw_mixed,
+    measure_mixed,
+    panel,
+    rule_title,
+)
+from .world import Object, Tile, World, build_worlds
+
+
+# --------------------------------------------------------------------------
+# 音频管理
+# --------------------------------------------------------------------------
+class Audio:
+    """音频管理：背景音乐切换 + 音效播放。"""
+
+    def __init__(self) -> None:
+        self.enabled = True
+        self.music_volume = 0.55
+        self.sfx_volume = 0.6
+        self.sounds: Dict[str, pygame.mixer.Sound] = {}
+        self.current_bgm = ""
+        self.music_ready = False
+
+    def init(self) -> None:
+        try:
+            pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=512)
+        except Exception:
+            self.enabled = False
+            return
+        from .config import AUDIO_DIR
+        for fn in os.listdir(AUDIO_DIR):
+            if not fn.endswith(".wav"):
+                continue
+            key = fn[4:-4]
+            try:
+                snd = pygame.mixer.Sound(os.path.join(AUDIO_DIR, fn))
+                snd.set_volume(self.sfx_volume)
+                self.sounds[key] = snd
+            except Exception:
+                pass
+        self.music_ready = True
+
+    def play(self, name: str) -> None:
+        if not self.enabled:
+            return
+        snd = self.sounds.get(name)
+        if snd:
+            snd.set_volume(self.sfx_volume)
+            try:
+                snd.play()
+            except Exception:
+                pass
+
+    def play_music(self, name: str) -> None:
+        if not self.enabled or not self.music_ready:
+            return
+        if name == self.current_bgm:
+            return
+        self.current_bgm = name
+        try:
+            pygame.mixer.music.load(
+                os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                             "assets", "audio", f"bgm_{name}.wav"))
+            pygame.mixer.music.set_volume(self.music_volume)
+            pygame.mixer.music.play(loops=-1, fade_ms=900)
+        except Exception:
+            pass
+
+    def stop_music(self) -> None:
+        if self.enabled and self.music_ready:
+            try:
+                pygame.mixer.music.fadeout(600)
+            except Exception:
+                pass
+        self.current_bgm = ""
+
+    def fade_music(self, v: float) -> None:
+        self.music_volume = max(0.0, min(1.0, v))
+        if self.enabled and self.music_ready:
+            try:
+                pygame.mixer.music.set_volume(self.music_volume)
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------
+# 粒子与特效
+# --------------------------------------------------------------------------
+class Particles:
+    def __init__(self) -> None:
+        self.items: List[Dict] = []
+        self.texts: List[Dict] = []
+
+    def burst(self, x: float, y: float, kind: str, color) -> None:
+        specs = {
+            "dust": (6, 40, 0.6, (198, 178, 140)),
+            "chips": (8, 70, 0.7, (150, 140, 130)),
+            "water": (7, 45, 0.5, (150, 200, 224)),
+            "sparkle": (10, 55, 0.9, (250, 232, 170)),
+            "hit": (9, 90, 0.5, (214, 110, 104)),
+        }
+        n, spd, life, col = specs.get(kind, specs["dust"])
+        for _ in range(n):
+            self.items.append({
+                "x": x, "y": y,
+                "vx": random.uniform(-spd, spd),
+                "vy": random.uniform(-spd * 0.9, -spd * 0.25),
+                "life": life * random.uniform(0.7, 1.3),
+                "max": life,
+                "color": col if color is None else color,
+                "size": 2,
+            })
+
+    def float_text(self, x: float, y: float, text: str, color) -> None:
+        self.texts.append({"x": x, "y": y, "text": text, "life": 1.4,
+                           "max": 1.4, "color": color})
+
+    def update(self, dt: float) -> None:
+        for p in list(self.items):
+            p["life"] -= dt
+            p["x"] += p["vx"] * dt
+            p["y"] += p["vy"] * dt
+            p["vy"] += 240 * dt
+            if p["life"] <= 0:
+                self.items.remove(p)
+        for t in list(self.texts):
+            t["life"] -= dt
+            t["y"] -= 26 * dt
+            if t["life"] <= 0:
+                self.texts.remove(t)
+
+    def draw(self, surf: pygame.Surface, cam_x: int, cam_y: int) -> None:
+        for p in self.items:
+            a = int(255 * max(0, p["life"] / p["max"]))
+            if a <= 0:
+                continue
+            s = pygame.Surface((p["size"], p["size"]), pygame.SRCALPHA)
+            s.fill((*p["color"], a))
+            surf.blit(s, (int(p["x"] - cam_x), int(p["y"] - cam_y)))
+        for t in self.texts:
+            a = int(255 * max(0, t["life"] / t["max"]))
+            if a <= 0:
+                continue
+            draw_mixed(surf, t["text"], (int(t["x"] - cam_x), int(t["y"] - cam_y)),
+                       13, t["color"], align="center")
+
+
+# --------------------------------------------------------------------------
+# 游戏状态机
+# --------------------------------------------------------------------------
+class Scene:
+    TITLE = "title"
+    PLAY = "play"
+    INVENTORY = "inventory"
+    DIALOG = "dialog"
+    SHOP = "shop"
+    SLEEP = "sleep"
+    DAY_END = "day_end"
+    PAUSED = "paused"
+    MINIMAP = "minimap"
+    QUESTS = "quests"
+    CRAFT = "craft"
+
+
+class Game:
+    def __init__(self, headless: bool = False) -> None:
+        pygame.init()
+        self.headless = headless
+        flags = 0
+        if headless:
+            os.environ["SDL_VIDEODRIVER"] = "dummy"
+        self.screen = pygame.display.set_mode((BASE_W * SCALE, BASE_H * SCALE), flags)
+        pygame.display.set_caption(f"{TITLE} · {TITLE_EN}")
+        self.canvas = pygame.Surface((BASE_W, BASE_H)).convert()
+        self.clock = pygame.time.Clock()
+
+        # 资源
+        CACHE.build()
+        self.audio = Audio()
+        if not headless:
+            self.audio.init()
+
+        # 字体
+        ui.FONTS.cn(16)
+
+        # 世界
+        self.worlds: Dict[str, World] = build_worlds()
+        self.world_key = "farm"
+        self.world = self.worlds["farm"]
+
+        # 实体
+        self.player = Player(self.world.spawn[0] * TILE + 8,
+                             self.world.spawn[1] * TILE + 8)
+        self.npcs: List[NPC] = []
+        for d in NPC_DEFS:
+            self.npcs.append(NPC(d, d.home[0] * TILE + 8, d.home[1] * TILE + 8))
+        self.slimes: List[Slime] = []
+
+        # 角色帧
+        self.char_frames: Dict[str, Dict[str, List[pygame.Surface]]] = {}
+        self._build_char_frames()
+
+        # 系统
+        self.clock_sys = Clock()
+        self.weather_fx = WeatherFX()
+        self.fishing = Fishing()
+        self.social = Social()
+        self.shop = Shop()
+        self.particles = Particles()
+        self.rng = random.Random()
+
+        # 状态
+        self.scene = Scene.TITLE
+        self.prev_scene = Scene.TITLE
+        self.cam_x = 0
+        self.cam_y = 0
+        self.frame = 0
+        self.time_acc = 0.0
+        self.notif = ""
+        self.notif_t = 0.0
+        self.running = True
+        self.fade_alpha = 0
+        self.fade_dir = 0
+        self.fade_cb = None
+        self.title_t = 0.0
+        self.menu = Menu([
+            ("开始新游戏", "New Game", "new"),
+            ("继续游戏", "Continue", "continue"),
+            ("设置", "Settings", "settings"),
+            ("退出", "Quit", "quit"),
+        ])
+        self.pause_menu = Menu([
+            ("继续游戏", "Resume", "resume"),
+            ("保存进度", "Save", "save"),
+            ("返回标题", "Title Screen", "title"),
+            ("退出游戏", "Quit Game", "quit"),
+        ])
+        self.container = ContainerUI(CACHE.icons)
+        self.hud = HUD(CACHE.misc)
+        self.shop_sel = 0
+        self.shop_mode = "buy"
+        self.selected_map = "farm"
+        self.settings_idx = 0
+        self.settings = {"music": 0.55, "sfx": 0.6, "scale": SCALE}
+        self.day_end_report: Dict = {}
+        self.paused = False
+        self.key_e_prev = False
+        self.tool_hold_t = 0.0
+        # 任务与成就
+        self.quests = QuestLog()
+        self.achievements = Achievements()
+        self.festival: Optional[Festival] = None
+        self.scheduler = Scheduler(self.world)
+        self.crafting = Crafting()
+        self.craft_sel = 0
+        self.craft_station = ""
+        self.summon_slimes()
+
+    # ------------------------------------------------------------------
+    # 初始化
+    # ------------------------------------------------------------------
+    def _build_char_frames(self) -> None:
+        for p in [self.player] + self.npcs:
+            frames = {}
+            for facing in ("down", "up", "side"):
+                frames[facing] = art.make_character_frames(p.palette, facing, 4)
+            self.char_frames[p.name_en if hasattr(p, "name_en") else "You"] = frames
+        self.player_frames = {
+            f: art.make_character_frames(self.player.palette, f, 4)
+            for f in ("down", "up", "side")
+        }
+        self.npc_frames: Dict[str, Dict[str, List[pygame.Surface]]] = {}
+        for n in self.npcs:
+            self.npc_frames[n.key] = {
+                f: art.make_character_frames(n.palette, f, 4)
+                for f in ("down", "up", "side")
+            }
+        self.slime_frames = {
+            1: make_slime_frames((126, 168, 148)),
+            2: make_slime_frames((152, 140, 186)),
+            3: make_slime_frames((196, 128, 108)),
+        }
+
+    def summon_slimes(self) -> None:
+        self.slimes.clear()
+        if self.world.md.kind != "mine":
+            return
+        for _ in range(4 + self.world.md.w // 40):
+            x = random.uniform(TILE, self.world.w * TILE - TILE)
+            y = random.uniform(TILE, self.world.h * TILE - TILE)
+            s = Slime(x, y, tier=random.choice([1, 1, 2, 3]))
+            self.slimes.append(s)
+
+    # ------------------------------------------------------------------
+    # 提示
+    # ------------------------------------------------------------------
+    def notify(self, text: str, dur: float = 2.4) -> None:
+        self.notif = text
+        self.notif_t = dur
+
+    # ------------------------------------------------------------------
+    # 场景切换
+    # ------------------------------------------------------------------
+    def goto(self, key: str) -> None:
+        if key not in self.worlds:
+            return
+        self.world_key = key
+        self.world = self.worlds[key]
+        wx, wy = self.world.spawn
+        self.player.x = wx * TILE + 8
+        self.player.y = wy * TILE + 8
+        self.summon_slimes()
+        self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
+
+    # ------------------------------------------------------------------
+    # 事件
+    # ------------------------------------------------------------------
+    def handle_events(self) -> None:
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT:
+                self.running = False
+            elif ev.type == pygame.KEYDOWN:
+                self.on_key(ev.key)
+            elif ev.type == pygame.MOUSEBUTTONDOWN:
+                self.on_click(ev.pos)
+
+    def on_key(self, key: int) -> None:
+        if self.scene == Scene.TITLE:
+            if key in (pygame.K_UP, pygame.K_w):
+                self.menu.move(-1)
+            elif key in (pygame.K_DOWN, pygame.K_s):
+                self.menu.move(1)
+            elif key in (pygame.K_RETURN, pygame.K_SPACE):
+                self.activate_menu(self.menu.activate())
+            return
+
+        if self.scene == Scene.PAUSED:
+            if key in (pygame.K_UP, pygame.K_w):
+                self.pause_menu.move(-1)
+            elif key in (pygame.K_DOWN, pygame.K_s):
+                self.pause_menu.move(1)
+            elif key in (pygame.K_RETURN, pygame.K_SPACE):
+                self.activate_menu(self.pause_menu.activate())
+            elif key == pygame.K_ESCAPE:
+                self.scene = Scene.PLAY
+            return
+
+        if self.scene == Scene.DIALOG:
+            if key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_ESCAPE):
+                if not self.social.advance():
+                    self.social.lines = []
+                elif getattr(self, "pending_quest", None):
+                    self.deliver_quest()
+                    self.social.lines = []
+            return
+
+        if self.scene == Scene.QUESTS:
+            if key in (pygame.K_ESCAPE, pygame.K_j):
+                self.scene = Scene.PLAY
+            return
+
+        if self.scene == Scene.CRAFT:
+            if key == pygame.K_ESCAPE:
+                self.scene = Scene.PLAY
+            elif key in (pygame.K_UP, pygame.K_w):
+                self.craft_sel = max(0, self.craft_sel - 1)
+            elif key in (pygame.K_DOWN, pygame.K_s):
+                self.craft_sel = min(len(RECIPES) - 1, self.craft_sel + 1)
+            elif key in (pygame.K_RETURN, pygame.K_SPACE):
+                self.craft_selected()
+            return
+
+        if self.scene == Scene.INVENTORY:
+            if key in (pygame.K_ESCAPE, pygame.K_i, pygame.K_TAB):
+                self.scene = Scene.PLAY
+            return
+
+        if self.scene == Scene.SHOP:
+            if key == pygame.K_ESCAPE:
+                self.scene = Scene.PLAY
+            elif key in (pygame.K_UP, pygame.K_w):
+                self.shop_sel = max(0, self.shop_sel - 1)
+            elif key in (pygame.K_DOWN, pygame.K_s):
+                self.shop_sel += 1
+            elif key in (pygame.K_RETURN, pygame.K_SPACE):
+                self.shop_buy()
+            elif key == pygame.K_TAB:
+                self.shop_mode = "sell" if self.shop_mode == "buy" else "buy"
+                self.shop_sel = 0
+            return
+
+        if self.scene == Scene.PLAY:
+            if key == pygame.K_ESCAPE:
+                self.scene = Scene.PAUSED
+            elif key in (pygame.K_i, pygame.K_TAB):
+                self.scene = Scene.INVENTORY
+            elif key == pygame.K_j:
+                self.open_quests_panel()
+            elif key == pygame.K_c:
+                self.scene = Scene.CRAFT
+                self.craft_sel = 0
+            elif key == pygame.K_e:
+                self.interact()
+            elif key == pygame.K_SPACE:
+                self.handle_space()
+            elif key == pygame.K_1 or key == pygame.K_KP1:
+                self.player.equip_hotbar(0)
+            elif key == pygame.K_2 or key == pygame.K_KP2:
+                self.player.equip_hotbar(1)
+            elif key == pygame.K_3 or key == pygame.K_KP3:
+                self.player.equip_hotbar(2)
+            elif key == pygame.K_4 or key == pygame.K_KP4:
+                self.player.equip_hotbar(3)
+            elif key == pygame.K_5 or key == pygame.K_KP5:
+                self.player.equip_hotbar(4)
+            elif key == pygame.K_6 or key == pygame.K_KP6:
+                self.player.equip_hotbar(5)
+            elif key == pygame.K_7 or key == pygame.K_KP7:
+                self.player.equip_hotbar(6)
+            elif key == pygame.K_8 or key == pygame.K_KP8:
+                self.player.equip_hotbar(7)
+            elif key == pygame.K_9 or key == pygame.K_KP9:
+                self.player.equip_hotbar(8)
+            elif key == pygame.K_0 or key == pygame.K_KP0:
+                self.player.equip_hotbar(9)
+
+    def activate_menu(self, action: str) -> None:
+        if action == "new":
+            self.start_new_game()
+        elif action == "continue":
+            if load_game(self.player, self.clock_sys, self.worlds,
+                           quests=self.quests, achievements=self.achievements):
+                self.world_key = "farm"
+                self.world = self.worlds["farm"]
+                wx, wy = self.world.spawn
+                self.player.x = wx * TILE + 8
+                self.player.y = wy * TILE + 8
+                self.scene = Scene.PLAY
+                self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
+                self.notify("欢迎回来")
+            else:
+                self.notify("没有找到存档")
+        elif action == "settings":
+            self.scene = Scene.PAUSED
+            self.pause_menu.index = 0
+        elif action == "quit":
+            self.running = False
+        elif action == "resume":
+            self.scene = Scene.PLAY
+        elif action == "save":
+            save_game(self.player, self.clock_sys, self.worlds,
+                          quests=self.quests, achievements=self.achievements)
+            self.notify("已保存 · Saved")
+            self.scene = Scene.PLAY
+        elif action == "title":
+            self.scene = Scene.TITLE
+
+    def start_new_game(self) -> None:
+        self.worlds = build_worlds()
+        self.world = self.worlds["farm"]
+        self.player = Player(self.world.spawn[0] * TILE + 8,
+                             self.world.spawn[1] * TILE + 8)
+        self.player_frames = {
+            f: art.make_character_frames(self.player.palette, f, 4)
+            for f in ("down", "up", "side")
+        }
+        self.clock_sys = Clock()
+        self.clock_sys.roll_weather(self.rng)
+        self.clock_sys.weather = self.clock_sys.tomorrow_weather
+        self.npcs = []
+        for d in NPC_DEFS:
+            self.npcs.append(NPC(d, d.home[0] * TILE + 8, d.home[1] * TILE + 8))
+        self.scene = Scene.PLAY
+        self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
+        self.notify("新的一天开始了 · A New Day")
+
+    # ------------------------------------------------------------------
+    # 交互
+    # ------------------------------------------------------------------
+    def talk_to_npc(self, npc) -> None:
+        """与 NPC 交互：优先处理可交付任务，否则普通对话。"""
+        from .systems import DialogueLine
+        p = self.player
+        npc.talked_today = True
+
+        # 1. 是否有该 NPC 的任务可交付
+        for q in self.quests.available_npc_quests(npc.key):
+            st = self.quests.states[q.key]
+            # 刷新进度
+            for k, need in q.target.items():
+                st.progress[k] = min(need, p.count(k))
+            if st.complete:
+                self.social.lines = [DialogueLine(
+                    npc.name_cn, npc.name_en,
+                    f"你做到了！这是给你的谢礼。",
+                    f"You did it! Here's your thanks.")]
+                self.social.speaker = npc.name_cn
+                self.social.speaker_en = npc.name_en
+                self.social.portrait = npc.key
+                self.social.char_idx = 0
+                self.social.char_timer = 0.0
+                self.pending_quest = q.key
+                self.scene = Scene.DIALOG
+                self.audio.play("dialog")
+                return
+
+        # 2. 有任务在进行中：展示进度
+        pending = self.quests.available_npc_quests(npc.key)
+        if pending:
+            q = pending[0]
+            st = self.quests.states[q.key]
+            prog = self.quests.progress_text(q.key)
+            self.social.lines = [DialogueLine(
+                npc.name_cn, npc.name_en,
+                f"「{q.name_cn}」——还差一些：{prog}",
+                f"\"{q.name_en}\" — still needed: {prog}")]
+            self.social.speaker = npc.name_cn
+            self.social.speaker_en = npc.name_en
+            self.social.portrait = npc.key
+            self.social.char_idx = 0
+            self.social.char_timer = 0.0
+            self.scene = Scene.DIALOG
+            self.audio.play("dialog")
+            return
+
+        # 3. 普通对话
+        self.social.start(npc.key, p, self.clock_sys.day)
+        self.social.portrait = npc.key
+        self.scene = Scene.DIALOG
+        self.audio.play("dialog")
+
+    def deliver_quest(self) -> None:
+        """交付当前待完成任务。"""
+        key = getattr(self, "pending_quest", None)
+        if not key:
+            return
+        msg = self.quests.turn_in(key, self.player)
+        self.pending_quest = None
+        if msg:
+            self.notify(msg, 3.2)
+            self.audio.play("levelup")
+            # 交付后刷新下一个任务的进度
+            for q in self.quests.active():
+                st = self.quests.states[q.key]
+                for k, need in q.target.items():
+                    st.progress[k] = min(need, self.player.count(k))
+
+    def open_quests_panel(self) -> None:
+        """打开任务日志。"""
+        self.scene = Scene.QUESTS
+
+    def check_achievements(self) -> None:
+        newly = self.achievements.check(self.player, self.clock_sys)
+        for a in newly:
+            self.notify(f"成就解锁：{a.name_cn} · {a.name_en}", 3.4)
+            self.audio.play("levelup")
+
+    # ------------------------------------------------------------------
+    # 交互
+    # ------------------------------------------------------------------
+    def facing_tile(self) -> Tuple[int, int]:
+        p = self.player
+        dx, dy = 0, 0
+        if p.facing == "down":
+            dy = 1
+        elif p.facing == "up":
+            dy = -1
+        else:
+            dx = 1 if getattr(p, "face_right", True) else -1
+        return p.tile_x + dx, p.tile_y + dy
+
+    def interact(self) -> None:
+        p = self.player
+        tx, ty = self.facing_tile()
+
+        # 1. NPC 对话
+        for n in self.npcs:
+            if abs(n.tile_x - tx) <= 1 and abs(n.tile_y - ty) <= 1:
+                self.talk_to_npc(n)
+                return
+
+        # 2. 建筑
+        door = self.world.building_doors.get((tx, ty))
+        if door:
+            self.goto(door)
+            return
+
+        # 3. 出货箱
+        obj = self.world.object_at(tx, ty)
+        if obj and obj.kind == "bin":
+            if p.basket:
+                total, detail = ship_items(p)
+                lines = [f"出货收入 {total}G"]
+                for k, n, v in detail[:6]:
+                    lines.append(f"{ITEMS[k].name_cn} x{n} → {v}G")
+                en_lines = [f"Total {total}G"]
+                for k, n, v in detail[:6]:
+                    en_lines.append(f"{ITEMS[k].name_en} x{n} = {v}G")
+                from .systems import DialogueLine
+                self.social.lines = [DialogueLine(
+                    "出货箱", "Shipping Bin", " ".join(lines), " ".join(en_lines))]
+                self.social.speaker = "出货箱"
+                self.social.speaker_en = "Shipping Bin"
+                self.social.portrait = "bin"
+                self.social.char_idx = 0
+                self.social.char_timer = 0.0
+                self.scene = Scene.DIALOG
+                self.audio.play("coin")
+            else:
+                self.notify("出货箱是空的 · Empty")
+            return
+
+        # 4. 商店
+        if obj and obj.kind == "shop":
+            self.open_shop("general")
+            return
+
+        # 5. 收获 / 采集
+        plot = self.world.plot_at(tx, ty)
+        if plot and plot.crop:
+            res = harvest_plot(p, self.world, plot)
+            if res.ok:
+                self.audio.play(res.sound or "harvest")
+                self.particles.burst(p.x, p.y - 8, res.particles or "sparkle", None)
+                self.notify(res.message)
+                if res.float_text:
+                    self.particles.float_text(p.x, p.y - 26, res.float_text,
+                                             PALETTE["gold"])
+            else:
+                self.audio.play("error")
+                self.notify(res.message)
+            return
+        if obj and obj.kind in ("bush", "weed"):
+            res = forage_object(p, self.world, obj)
+            if res.ok:
+                self.audio.play(res.sound or "harvest")
+                self.particles.burst(p.x, p.y - 8, res.particles or "sparkle", None)
+                self.notify(res.message)
+            else:
+                self.audio.play("error")
+                self.notify(res.message)
+            return
+
+        # 6. 箱子
+        if obj and obj.kind == "chest":
+            self.scene = Scene.INVENTORY
+            self.audio.play("open")
+            return
+
+        # 7. 睡觉
+        if obj and obj.kind == "bed":
+            self.scene = Scene.SLEEP
+            return
+
+        # 8. 传送点
+        target = self.world.warp.get((tx, ty))
+        if target:
+            self.goto(target)
+            return
+
+        self.notify("这里没有可以互动的东西")
+
+    def handle_space(self) -> None:
+        """空格：钓鱼 / 攻击 / 拉锯。"""
+        p = self.player
+        # 钓鱼中
+        if self.fishing.state.active:
+            s = self.fishing.state
+            if s.phase == "bite":
+                self.fishing.start_reel()
+                self.audio.play("click")
+            elif s.phase == "reel":
+                self.fishing.reel_input(True)
+            elif s.phase == "wait":
+                self.fishing.end()
+                self.notify("收起了钓竿")
+            return
+        # 攻击
+        for s in self.slimes:
+            if abs(s.tile_x - p.tile_x) <= 1 and abs(s.tile_y - p.tile_y) <= 1:
+                dmg = 8 + p.level * 2
+                s.hp -= dmg
+                self.audio.play("hit")
+                self.particles.burst(s.x, s.y - 8, "hit", None)
+                if s.hp <= 0:
+                    s.dead = True
+                    drops = ["coal", "copper_ore", "iron_ore"]
+                    got = random.choice(drops)
+                    p.add_item(got, 1)
+                    self.particles.float_text(s.x, s.y - 20, f"+{ITEMS[got].name_cn}",
+                                              PALETTE["gold"])
+                    p.gain_exp(10)
+                return
+        # 使用工具攻击/钓鱼
+        if p.use_tool() == "rod":
+            self.fishing.cast()
+            self.audio.play("cast")
+            self.notify("抛竿… Casting")
+
+    def open_shop(self, kind: str) -> None:
+        self.shop_kind = kind
+        self.shop_sel = 0
+        self.shop_mode = "buy"
+        self.shop_stock = self.shop.ensure_stock(kind, self.clock_sys.day, self.rng)
+        self.scene = Scene.SHOP
+        self.audio.play("open")
+
+    def shop_buy(self) -> None:
+        p = self.player
+        if self.shop_mode == "buy":
+            if self.shop_sel >= len(self.shop_stock):
+                return
+            key = self.shop_stock[self.shop_sel]
+            price = Shop.price_of(key, self.shop_kind)
+            if key in TOOLS:
+                if key in p.inventory:
+                    self.notify("已经拥有该工具")
+                    self.audio.play("error")
+                    return
+            if p.gold < price:
+                self.notify("金币不足")
+                self.audio.play("error")
+                return
+            p.gold -= price
+            p.add_item(key, 1)
+            if key in TOOLS:
+                # 工具自动装入快捷栏
+                for i, h in enumerate(p.hotbar):
+                    if h is None:
+                        p.hotbar[i] = key
+                        p.equip_hotbar(i)
+                        break
+            self.audio.play("coin")
+            self.notify(f"购买 {ITEMS[key].name_cn}")
+        else:
+            # 出售
+            keys = list(p.inventory.keys())
+            if self.shop_sel >= len(keys):
+                return
+            key = keys[self.shop_sel]
+            item = ITEMS.get(key)
+            if not item or not item.sell:
+                self.notify("这件物品无法出售")
+                self.audio.play("error")
+                return
+            p.remove_item(key, 1)
+            p.gold += item.sell
+            p.money_earned_today += item.sell
+            p.money_earned_total += item.sell
+            p.stats["sold"] += 1
+            self.audio.play("coin")
+            self.notify(f"卖出 {item.name_cn} +{item.sell}G")
+
+    # ------------------------------------------------------------------
+    # 更新
+    # ------------------------------------------------------------------
+    def update(self, dt: float) -> None:
+        self.frame += 1
+        self.title_t += dt
+        self.notif_t = max(0.0, self.notif_t - dt)
+
+        if self.fade_dir:
+            self.fade_alpha += self.fade_dir * dt * 2.4
+            if self.fade_alpha >= 255 and self.fade_dir > 0:
+                self.fade_alpha = 255
+                self.fade_dir = 0
+                if self.fade_cb:
+                    self.fade_cb()
+                    self.fade_cb = None
+            elif self.fade_alpha <= 0 and self.fade_dir < 0:
+                self.fade_alpha = 0
+                self.fade_dir = 0
+
+        if self.scene == Scene.TITLE:
+            self.menu.rect = pygame.Rect(BASE_W // 2 - 130, 330, 260, 176)
+            return
+
+        if self.scene == Scene.PLAY:
+            self.update_play(dt)
+        elif self.scene == Scene.DIALOG:
+            self.social.update(dt)
+        elif self.scene == Scene.SLEEP:
+            pass
+        elif self.scene == Scene.INVENTORY:
+            pass
+        elif self.scene == Scene.SHOP:
+            pass
+        elif self.scene == Scene.PAUSED:
+            pass
+
+        self.particles.update(dt)
+
+    def update_play(self, dt: float) -> None:
+        p = self.player
+        p.clock_season = self.clock_sys.season
+        keys = pygame.key.get_pressed()
+
+        # --- 移动 ---
+        dx = dy = 0
+        if keys[pygame.K_LEFT] or keys[pygame.K_a]:
+            dx -= 1
+        if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
+            dx += 1
+        if keys[pygame.K_UP] or keys[pygame.K_w]:
+            dy -= 1
+        if keys[pygame.K_DOWN] or keys[pygame.K_s]:
+            dy += 1
+
+        if dx and dy:
+            dx *= 0.7071
+            dy *= 0.7071
+
+        speed = p.speed * (1.35 if self.fishing.state.active else 1.0)
+        if dx:
+            p.face_right = dx > 0
+        moved = p.try_move(dx * speed * dt, dy * speed * dt, self.world)
+        p.moving = moved
+        p.anim.update(dt, moved, 4)
+
+        if moved and self.frame % 12 == 0:
+            self.audio.play("step")
+
+        # --- 工具使用（按住 Ctrl / J 持续作用于面前格）---
+        if keys[pygame.K_LCTRL] or keys[pygame.K_j]:
+            self.tool_hold_t += dt
+            if self.tool_hold_t >= 0.28:
+                self.tool_hold_t = 0.0
+                self.use_tool_at_facing()
+
+        # --- 相机 ---
+        self.update_camera(dt)
+
+        # --- 时间 ---
+        if self.clock_sys.tick(dt):
+            self.sleep_transition()
+        self.update_music()
+
+        # --- 天气 ---
+        self.weather_fx.update(dt, BASE_W, BASE_H)
+
+        # --- NPC（按日程移动）---
+        if self.world.md.kind != "interior":
+            for n in self.npcs:
+                n.anim.update(dt, n.moving, 4)
+                tgt = self.scheduler.target_tile(
+                    n.key, self.clock_sys.minute, (n.tile_x, n.tile_y))
+                if tgt:
+                    tx, ty = tgt
+                    gx, gy = tx * TILE + TILE // 2, ty * TILE + TILE // 2
+                    if abs(gx - n.x) > 4 or abs(gy - n.y) > 4:
+                        # 朝目标行走
+                        dx, dy = gx - n.x, gy - n.y
+                        d = max(1.0, (dx * dx + dy * dy) ** 0.5)
+                        n.moving = n.try_move(dx / d * n.speed * dt,
+                                              dy / d * n.speed * dt, self.world)
+                    else:
+                        n.moving = False
+                else:
+                    n.wander(self.world, dt, self.rng)
+
+        # --- 史莱姆 ---
+        for s in list(self.slimes):
+            if s.dead:
+                self.slimes.remove(s)
+                continue
+            s.update(p, self.world, dt)
+            # 接触伤害
+            if abs(s.tile_x - p.tile_x) <= 0 and abs(s.tile_y - p.tile_y) <= 0:
+                if self.frame % 40 == 0:
+                    p.hp = max(0, p.hp - s.damage)
+                    self.audio.play("hit")
+                    self.particles.burst(p.x, p.y - 8, "hit", None)
+                    if p.hp <= 0:
+                        p.hp = p.max_hp
+                        p.energy = 0
+                        p.x = self.world.spawn[0] * TILE + 8
+                        p.y = self.world.spawn[1] * TILE + 8
+                        self.notify("体力耗尽，晕倒了…")
+
+        # --- 钓鱼 ---
+        ev = self.fishing.update(dt, p)
+        if ev:
+            if ev == "bite":
+                self.notify("咬钩了！· Bite!", 1.5)
+                self.audio.play("dialog")
+            elif ev.startswith("caught:"):
+                key = ev.split(":", 1)[1]
+                p.add_item(key, 1)
+                p.stats["caught"] += 1
+                p.gain_exp(14)
+                self.audio.play("harvest")
+                self.particles.burst(p.x, p.y - 8, "sparkle", None)
+                self.notify(f"钓到了 {ITEMS[key].name_cn}")
+                self.fishing.end()
+            elif ev == "escaped":
+                self.audio.play("error")
+                self.notify("鱼跑掉了…")
+                self.fishing.end()
+
+        # --- 交互键（边沿触发，避免连按重复）---
+        if keys[pygame.K_e] and not self.key_e_prev:
+            self.interact()
+        self.key_e_prev = keys[pygame.K_e] != 0
+
+        # --- 夜晚自动回家 ---
+        if self.clock_sys.minute > 25 * 60:
+            self.notify("太晚了，该回家了", 3.0)
+
+    def use_tool_at_facing(self) -> None:
+        tx, ty = self.facing_tile()
+        tool = self.player.use_tool()
+        res = Interaction.use_tool(self.player, self.world, tx, ty, tool)
+        if res.ok:
+            self.audio.play(res.sound or "click")
+            if res.particles:
+                self.particles.burst(tx * TILE + 8, ty * TILE + 4,
+                                     res.particles, None)
+            if res.float_text:
+                self.particles.float_text(tx * TILE + 8, ty * TILE - 6,
+                                          res.float_text, PALETTE["gold"])
+            if res.message:
+                self.notify(res.message, 1.6)
+        else:
+            if res.message:
+                self.audio.play("error")
+                self.notify(res.message, 1.4)
+
+    def update_camera(self, dt: float) -> None:
+        p = self.player
+        tx = p.x - BASE_W // 2
+        ty = p.y - BASE_H // 2
+        max_x = max(0, self.world.w * TILE - BASE_W)
+        max_y = max(0, self.world.h * TILE - BASE_H)
+        tx = max(0, min(max_x, tx))
+        ty = max(0, min(max_y, ty))
+        # 平滑跟随
+        k = min(1.0, dt * 7.0)
+        self.cam_x += (tx - self.cam_x) * k
+        self.cam_y += (ty - self.cam_y) * k
+
+    def update_music(self) -> None:
+        c = self.clock_sys
+        if self.world.md.kind == "mine":
+            self.audio.play_music("mine")
+            return
+        if self.world.md.kind == "town" and c.phase in ("morning", "afternoon"):
+            self.audio.play_music("town_day")
+            return
+        night = c.phase in ("night", "late_night", "dusk")
+        suffix = "night" if night else "day"
+        self.audio.play_music(f"{c.season}_{suffix}")
+
+    def sleep_transition(self) -> None:
+        """过夜结算。"""
+        report = advance_day(self.worlds, self.player, self.clock_sys, self.rng)
+        self.clock_sys.next_day()
+        self.clock_sys.roll_weather(self.rng)
+        self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
+        self.day_end_report = report
+        self.scene = Scene.DAY_END
+        self.audio.play("levelup")
+
+        # 节日检测
+        self.festival = festival_on(self.clock_sys)
+        if self.festival:
+            npc = festival_gift(self.festival, self.player)
+            if npc:
+                self.notify(f"{self.festival.name_cn}！收到 {npc.name_cn} 的礼物 +300G",
+                            4.0)
+            self.audio.play("levelup")
+
+        # 成就检查
+        self.check_achievements()
+
+    # ------------------------------------------------------------------
+    # 渲染
+    # ------------------------------------------------------------------
+    def render(self) -> None:
+        s = self.canvas
+        if self.scene == Scene.TITLE:
+            ui.draw_title(s, self.title_t)
+            self.menu.draw(s, self.title_t)
+            hint = "↑↓ 选择   Enter 确认 · Navigate & Confirm"
+            draw_mixed(s, hint, (BASE_W // 2, BASE_H - 34), 12,
+                       PALETTE["ink_soft"], PALETTE["gold"], align="center")
+            self.blit_to_screen()
+            return
+
+        self.render_world(s)
+
+        if self.scene in (Scene.PLAY, Scene.DIALOG, Scene.SLEEP):
+            self.hud.draw(s, self.player, self.clock_sys, s, BASE_W, BASE_H,
+                          self.notif, self.notif_t)
+
+        if self.scene == Scene.DIALOG:
+            self.draw_dialog(s)
+        elif self.scene == Scene.INVENTORY:
+            self.draw_inventory(s)
+        elif self.scene == Scene.SHOP:
+            self.draw_shop(s)
+        elif self.scene == Scene.PAUSED:
+            self.draw_pause(s)
+        elif self.scene == Scene.QUESTS:
+            self.draw_quests(s)
+        elif self.scene == Scene.CRAFT:
+            self.draw_craft(s)
+        elif self.scene == Scene.DAY_END:
+            self.draw_day_end(s)
+
+        self.particles.draw(s, int(self.cam_x), int(self.cam_y))
+        self.blit_to_screen()
+
+    def render_world(self, s: pygame.Surface) -> None:
+        # 天空/地面
+        season = self.clock_sys.season
+        tint = SEASON_TINT[season]
+        base = mix(PALETTE["grass"], tint, 0.12)
+        s.fill(base)
+
+        self.world.draw_ground(s, int(self.cam_x), int(self.cam_y), CACHE.tiles,
+                               BASE_W, BASE_H, season, self.frame)
+        self.world.draw_plots(s, int(self.cam_x), int(self.cam_y), CROP_ART,
+                              BASE_W, BASE_H)
+
+        # --- 深度排序绘制（2.5D 关键）---
+        drawables = []
+        for o in self.world.objects:
+            drawables.append((o.depth, "obj", o))
+        for n in self.npcs:
+            if self.world.md.kind != "interior":
+                drawables.append((n.depth, "npc", n))
+        for sl in self.slimes:
+            drawables.append((sl.depth, "slime", sl))
+        drawables.append((self.player.depth, "player", self.player))
+        drawables.sort(key=lambda t: t[0])
+
+        cam_x, cam_y = int(self.cam_x), int(self.cam_y)
+        for _, kind, ent in drawables:
+            if kind == "obj":
+                self.draw_object(s, ent, cam_x, cam_y)
+            elif kind == "npc":
+                from .entities import draw_entity
+                draw_entity(s, ent, cam_x, cam_y, self.npc_frames.get(ent.key, {}))
+            elif kind == "slime":
+                from .entities import draw_entity
+                fr = self.slime_frames.get(ent.tier, self.slime_frames[1])
+                img = fr[int(ent.anim_t * 8) % len(fr)]
+                sx = int(ent.x - cam_x)
+                sy = int(ent.y - cam_y)
+                sh = pygame.Surface((12, 5), pygame.SRCALPHA)
+                pygame.draw.ellipse(sh, (20, 18, 24, 70), pygame.Rect(0, 0, 12, 5))
+                s.blit(sh, (sx - 6, sy - 3))
+                s.blit(img, (sx - img.get_width() // 2, sy - img.get_height() + 4))
+            else:
+                from .entities import draw_entity
+                draw_entity(s, ent, cam_x, cam_y, self.player_frames)
+
+        # --- 光照叠加 ---
+        self.draw_lighting(s)
+
+        # --- 天气 ---
+        self.weather_fx.draw(s, CACHE.misc.get("raindrop"),
+                             CACHE.misc.get("snowflake"), cam_x, cam_y)
+
+        # --- 钓鱼线 ---
+        if self.fishing.state.active:
+            bx = int(self.player.x - cam_x)
+            by = int(self.player.y - cam_y)
+            pygame.draw.line(s, (245, 241, 233), (bx + 6, by - 12), (bx + 26, by + 26), 1)
+            pygame.draw.circle(s, PALETTE["rose"], (bx + 26, by + 26), 2)
+
+    def draw_object(self, s: pygame.Surface, o: Object, cam_x: int, cam_y: int) -> None:
+        img = None
+        if o.kind in ("tree", "fruit_tree", "pine"):
+            key = {"tree": "tree", "fruit_tree": "fruit_tree", "pine": "pine"}[o.kind]
+            lst = CACHE.props.get(key)
+            if lst:
+                img = lst[o.variant % len(lst)]
+        elif o.kind.startswith("rock"):
+            lst = CACHE.props.get(o.kind)
+            if lst:
+                img = lst[0]
+        elif o.kind in ("bush",):
+            lst = CACHE.props.get("bush_berry" if o.data.get("berry") else "bush")
+            if lst:
+                img = lst[o.variant % len(lst)]
+        elif o.kind == "weed":
+            lst = CACHE.props.get("weed")
+            if lst:
+                img = lst[o.variant % len(lst)]
+        elif o.kind == "fence":
+            img = CACHE.props["fence"][0]
+        elif o.kind == "chest":
+            img = CACHE.props["chest"][0]
+        elif o.kind == "bin":
+            img = CACHE.props["bin"][0]
+        elif o.kind == "sign":
+            img = CACHE.props["sign"][0]
+        elif o.kind == "lamp":
+            img = CACHE.props["lamp"][0]
+        elif o.kind == "campfire":
+            img = CACHE.props["campfire"][int(self.frame / 12) % 2]
+        elif o.kind == "house":
+            lst = CACHE.props["house"]
+            img = lst[o.variant % len(lst)]
+        elif o.kind == "shop":
+            img = CACHE.props["shop"][0]
+
+        if img is None:
+            return
+
+        sx = o.x * TILE + TILE // 2 - img.get_width() // 2
+        sy = o.y * TILE + TILE - img.get_height()
+        # 阴影
+        if o.kind in ("tree", "fruit_tree", "pine", "house", "shop", "bush"):
+            sh = pygame.Surface((max(10, img.get_width() // 2), 6),
+                                pygame.SRCALPHA)
+            pygame.draw.ellipse(sh, (20, 18, 24, 55),
+                                pygame.Rect(0, 0, sh.get_width(), 6))
+            s.blit(sh, (sx + img.get_width() // 2 - sh.get_width() // 2,
+                        o.y * TILE + TILE - 5))
+        s.blit(img, (sx - cam_x, sy - cam_y))
+
+        # 交互提示
+        if o.kind in ("bin", "shop", "house", "sign", "chest"):
+            tx = self.player.tile_x
+            ty = self.player.tile_y
+            if abs(o.x - tx) <= 1 and abs(o.y - ty) <= 1:
+                label = o.data.get("label", "")
+                if o.kind == "bin":
+                    label = "出货箱 Shipping"
+                if o.kind == "sign":
+                    label = o.data.get("text", "")
+                if label:
+                    bob = math.sin(self.frame * 0.09) * 2
+                    w, _ = measure_mixed(label, 12)
+                    bx = int(o.x * TILE + TILE // 2 - cam_x - w / 2)
+                    by = int(sy - cam_y - 16 + bob)
+                    r = pygame.Rect(bx - 6, by - 3, w + 12, 17)
+                    p = pygame.Surface((r.w, r.h), pygame.SRCALPHA)
+                    pygame.draw.rect(p, (245, 241, 233, 220),
+                                     pygame.Rect(0, 0, r.w, r.h), border_radius=2)
+                    s.blit(p, r.topleft)
+                    pygame.draw.rect(s, (*PALETTE["ink"], 120), r, 1, border_radius=2)
+                    draw_mixed(s, label, (r.centerx, r.y + 2), 12,
+                               PALETTE["ink"], align="center")
+
+    def draw_lighting(self, s: pygame.Surface) -> None:
+        """昼夜光照：颜色叠加 + 夜晚暗角。"""
+        c = self.clock_sys
+        m = c.minute
+        # 关键时间点
+        keyframes = [
+            (0, (40, 48, 92, 190)),
+            (5 * 60, (44, 52, 96, 185)),
+            (6 * 60, (120, 110, 140, 110)),
+            (8 * 60, (255, 235, 190, 26)),
+            (12 * 60, (255, 250, 220, 18)),
+            (17 * 60, (255, 214, 160, 40)),
+            (19 * 60, (150, 100, 130, 120)),
+            (21 * 60, (46, 50, 96, 185)),
+            (26 * 60, (38, 46, 90, 195)),
+        ]
+        col = keyframes[-1][1]
+        for i in range(len(keyframes) - 1):
+            t0, c0 = keyframes[i]
+            t1, c1 = keyframes[i + 1]
+            if t0 <= m <= t1:
+                tt = (m - t0) / max(1, t1 - t0)
+                col = tuple(int(c0[j] + (c1[j] - c0[j]) * tt) for j in range(4))
+                break
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill(col)
+        s.blit(overlay, (0, 0))
+
+        # 夜晚暗角
+        if col[3] > 120:
+            vig = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+            for i in range(10):
+                a = int((i + 1) * col[3] * 0.035)
+                pygame.draw.rect(vig, (18, 16, 30, a),
+                                 pygame.Rect(i * 9, i * 6,
+                                             BASE_W - i * 18, BASE_H - i * 12))
+            s.blit(vig, (0, 0))
+
+        # 夜晚灯光光晕
+        if c.phase in ("night", "late_night", "dusk"):
+            glow = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+            for o in self.world.objects:
+                if o.kind in ("lamp", "campfire"):
+                    gx = o.x * TILE + TILE // 2 - int(self.cam_x)
+                    gy = o.y * TILE + TILE // 2 - int(self.cam_y)
+                    for r in range(56, 0, -8):
+                        a = int(26 * (1 - r / 56))
+                        pygame.draw.circle(glow, (255, 226, 150, a), (gx, gy), r)
+            s.blit(glow, (0, 0))
+
+    def draw_dialog(self, s: pygame.Surface) -> None:
+        """对话框：纸色面板 + 衬线中英混排 + 打字机效果。"""
+        r = pygame.Rect(40, BASE_H - 150, BASE_W - 80, 116)
+        panel(s, r, PALETTE["paper"], 246, PALETTE["ink"], 200,
+              accent=PALETTE["gold"])
+        # 头像
+        name = self.social.speaker
+        name_en = self.social.speaker_en
+        draw_mixed(s, name, (r.x + 22, r.y + 14), 17, PALETTE["ink"])
+        nw = measure_mixed(name, 17)[0]
+        draw_mixed(s, name_en.upper(), (r.x + 26 + nw, r.y + 20), 11,
+                   PALETTE["ink_soft"], PALETTE["gold"])
+        pygame.draw.line(s, PALETTE["paper_dim"],
+                         (r.x + 20, r.y + 44), (r.right - 20, r.y + 44), 1)
+
+        line = self.social.lines[0] if self.social.lines else None
+        if line:
+            shown = line.text[:max(1, self.social.char_idx + 1)]
+            draw_mixed(s, shown, (r.x + 24, r.y + 56), 15, PALETTE["ink"])
+            draw_mixed(s, line.text_en, (r.x + 24, r.y + 82), 11,
+                       PALETTE["ink_soft"], PALETTE["gold"])
+        # 继续提示
+        if self.social.finished:
+            blink = (self.frame // 18) % 2 == 0
+            if blink:
+                draw_mixed(s, "Enter 继续", (r.right - 24, r.bottom - 24), 11,
+                           PALETTE["ink_soft"], PALETTE["gold"], align="right")
+
+    def draw_inventory(self, s: pygame.Surface) -> None:
+        """背包界面：左背包、右信息，极简网格。"""
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill((24, 20, 28, 130))
+        s.blit(overlay, (0, 0))
+
+        inv_keys = list(self.player.inventory.keys())
+        slots: List[Optional[str]] = list(inv_keys)
+        # 网格按内容行数自适应，避免大片留白
+        rows = max(3, min(6, ((len(slots) + 9) // 10) or 1))
+        cols = 10
+        total = rows * cols
+
+        w = 580
+        grid_h = rows * self.container.CELL + (rows - 1) * self.container.GAP
+        h = 96 + grid_h + 108          # 标题区 + 网格 + 快捷栏区
+        r = pygame.Rect(BASE_W // 2 - w // 2, max(20, BASE_H // 2 - h // 2), w, h)
+        panel(s, r, PALETTE["paper"], 248, PALETTE["ink"], 210,
+              accent=PALETTE["gold"])
+
+        y = rule_title(s, r.x + 26, r.y + 18, "背包", "Inventory", 19)
+        draw_mixed(s, f"{len(inv_keys)} 种物品 · {self.player.total_items()} 件",
+                   (r.right - 26, r.y + 26), 12, PALETTE["ink_soft"], align="right")
+        divider(s, r.x + 26, y, r.right - 26)
+
+        grid = self.container.grid_rect(r.x + 26, y + 12, cols, rows)
+        self.container.draw_grid(s, grid, slots + [None] * (total - len(slots)),
+                                 self.player.inventory, cols)
+
+        # 快捷栏
+        hb_y = r.bottom - 84
+        draw_mixed(s, "快捷栏 Hotbar", (r.x + 26, hb_y - 20), 12,
+                   PALETTE["ink_soft"], PALETTE["gold"])
+        for i, key in enumerate(self.player.hotbar):
+            cr = pygame.Rect(r.x + 26 + i * 38, hb_y, 34, 34)
+            sel = (i == self.player.selected)
+            panel(s, cr, PALETTE["paper_warm"], 220, PALETTE["ink"],
+                  180 if sel else 70, radius=2, shadow=False)
+            if sel:
+                pygame.draw.rect(s, PALETTE["gold"], cr, 1, border_radius=2)
+            if key:
+                icon = CACHE.icons.get(key)
+                if icon:
+                    s.blit(icon, (cr.centerx - icon.get_width() // 2,
+                                  cr.centery - icon.get_height() // 2))
+
+        # 提示
+        draw_mixed(s, "ESC / I 关闭 · 数字键切换快捷栏 · 左键装备到快捷栏",
+                   (r.centerx, r.bottom - 30), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
+
+        # 悬停提示
+        mx, my = pygame.mouse.get_pos()
+        mx = mx // SCALE
+        my = my // SCALE
+        hover_key = None
+        for i, k in enumerate(slots):
+            cr = self.container.cell_rect(grid.x, grid.y, i)
+            if cr.collidepoint(mx, my):
+                hover_key = k
+                break
+        self.container.draw_tooltip(s, hover_key, self.player.inventory, mx, my)
+
+    def draw_shop(self, s: pygame.Surface) -> None:
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill((24, 20, 28, 130))
+        s.blit(overlay, (0, 0))
+
+        w, h = 620, 430
+        r = pygame.Rect(BASE_W // 2 - w // 2, BASE_H // 2 - h // 2, w, h)
+        panel(s, r, PALETTE["paper"], 248, PALETTE["ink"], 210,
+              accent=PALETTE["gold"])
+
+        title = "谷仓杂货铺" if self.shop_kind == "general" else "工坊商店"
+        y = rule_title(s, r.x + 26, r.y + 18, title, "Shop", 19)
+        draw_mixed(s, f"{self.player.gold:,} G", (r.right - 26, r.y + 22), 18,
+                   PALETTE["ink"], align="right")
+        divider(s, r.x + 26, y, r.right - 26)
+
+        # 模式切换
+        mode_y = y + 10
+        for i, (cn, en) in enumerate([("购买", "Buy"), ("出售", "Sell")]):
+            mr = pygame.Rect(r.x + 26 + i * 92, mode_y, 84, 24)
+            sel = ((i == 0) == (self.shop_mode == "buy"))
+            panel(s, mr, PALETTE["paper_warm"] if not sel else PALETTE["paper"],
+                  240, PALETTE["ink"], 190 if sel else 80, radius=2, shadow=False)
+            draw_mixed(s, f"{cn} {en}", (mr.centerx, mr.y + 4), 12,
+                       PALETTE["ink"] if sel else PALETTE["ink_soft"],
+                       align="center")
+
+        list_y = mode_y + 36
+        if self.shop_mode == "buy":
+            items = self.shop_stock
+        else:
+            items = list(self.player.inventory.keys())
+
+        for i, key in enumerate(items[:11]):
+            if i >= 11:
+                break
+            item = ITEMS.get(key)
+            if not item:
+                continue
+            ir = pygame.Rect(r.x + 26, list_y + i * 28, w - 52, 26)
+            sel = (i == self.shop_sel)
+            if sel:
+                panel(s, ir, PALETTE["paper_warm"], 255, PALETTE["ink"], 170,
+                      radius=2, shadow=False)
+                pygame.draw.rect(s, PALETTE["gold"], ir, 1, border_radius=2)
+            icon = CACHE.icons.get(key)
+            if icon:
+                s.blit(icon, (ir.x + 4, ir.y + 5))
+            draw_mixed(s, item.name_cn, (ir.x + 30, ir.y + 5), 13, PALETTE["ink"])
+            nw = measure_mixed(item.name_cn, 13)[0]
+            draw_mixed(s, item.name_en, (ir.x + 36 + nw, ir.y + 8), 10,
+                       PALETTE["ink_soft"], PALETTE["gold"])
+            if self.shop_mode == "buy":
+                price = Shop.price_of(key, self.shop_kind)
+                draw_mixed(s, f"{price}G", (ir.right - 12, ir.y + 6), 13,
+                           PALETTE["ink"], align="right")
+            else:
+                n = self.player.inventory.get(key, 0)
+                draw_mixed(s, f"×{n}  →  {item.sell}G", (ir.right - 12, ir.y + 6),
+                           12, PALETTE["ink"], align="right")
+
+        draw_mixed(s, "↑↓ 选择   Enter 交易   Tab 切换买卖   ESC 离开",
+                   (r.centerx, r.bottom - 30), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
+
+    def draw_pause(self, s: pygame.Surface) -> None:
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill((24, 20, 28, 150))
+        s.blit(overlay, (0, 0))
+        r = pygame.Rect(BASE_W // 2 - 170, BASE_H // 2 - 150, 340, 300)
+        panel(s, r, PALETTE["paper"], 246, PALETTE["ink"], 200,
+              accent=PALETTE["gold"])
+        draw_mixed(s, "暂停", (r.centerx, r.y + 22), 22, PALETTE["ink"],
+                   align="center")
+        draw_mixed(s, "PAUSED", (r.centerx, r.y + 52), 12,
+                   PALETTE["ink_soft"], PALETTE["gold"], align="center")
+        divider(s, r.x + 30, r.y + 76, r.right - 30)
+        self.pause_menu.rect = pygame.Rect(r.x + 30, r.y + 92, r.w - 60, 176)
+        self.pause_menu.draw(s, 0)
+        draw_mixed(s, "ESC 返回游戏 · ESC to resume",
+                   (r.centerx, r.bottom - 26), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
+
+    def craft_selected(self) -> None:
+        """制作当前选中的配方。"""
+        if self.craft_sel < 0 or self.craft_sel >= len(RECIPES):
+            return
+        r = RECIPES[self.craft_sel]
+        ok, why = self.crafting.craft(r, self.player, self.craft_station)
+        if ok:
+            self.audio.play("pickup")
+            self.notify(why + f" · {r.name_en}", 2.0)
+        else:
+            self.audio.play("error")
+            self.notify(why, 1.6)
+
+    def draw_craft(self, s: pygame.Surface) -> None:
+        """制作面板。"""
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill((24, 20, 28, 140))
+        s.blit(overlay, (0, 0))
+
+        w, h = 620, 440
+        r = pygame.Rect(BASE_W // 2 - w // 2, max(16, BASE_H // 2 - h // 2), w, h)
+        panel(s, r, PALETTE["paper"], 248, PALETTE["ink"], 210,
+              accent=PALETTE["gold"])
+
+        y = rule_title(s, r.x + 26, r.y + 18, "制作", "Crafting", 19)
+        draw_mixed(s, f"{len(self.crafting.available(self.player, self.craft_station))}"
+                      f"/{len(RECIPES)} 可制作",
+                   (r.right - 26, r.y + 26), 12, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="right")
+        divider(s, r.x + 26, y, r.right - 26)
+
+        # 工位切换
+        mode_y = y + 10
+        for i, (cn, en, key) in enumerate([("随身", "Any", ""),
+                                           ("工坊", "Workshop", "workshop"),
+                                           ("厨房", "Kitchen", "kitchen")]):
+            mr = pygame.Rect(r.x + 26 + i * 92, mode_y, 84, 24)
+            sel = (self.craft_station == key)
+            panel(s, mr, PALETTE["paper"] if sel else PALETTE["paper_warm"],
+                  240, PALETTE["ink"], 190 if sel else 80, radius=2, shadow=False)
+            draw_mixed(s, f"{cn} {en}", (mr.centerx, mr.y + 4), 12,
+                       PALETTE["ink"] if sel else PALETTE["ink_soft"],
+                       align="center")
+
+        list_y = mode_y + 36
+        for i, rec in enumerate(RECIPES[:11]):
+            ir = pygame.Rect(r.x + 26, list_y + i * 28, w - 52, 26)
+            sel = (i == self.craft_sel)
+            ok, why = self.crafting.can_craft(rec, self.player, self.craft_station)
+            if sel:
+                panel(s, ir, PALETTE["paper_warm"], 255, PALETTE["ink"], 170,
+                      radius=2, shadow=False)
+                pygame.draw.rect(s, PALETTE["gold"], ir, 1, border_radius=2)
+            icon = CACHE.icons.get(rec.output)
+            if icon:
+                s.blit(icon, (ir.x + 4, ir.y + 5))
+            name_c = PALETTE["ink"] if ok else PALETTE["ink_soft"]
+            draw_mixed(s, rec.name_cn, (ir.x + 30, ir.y + 5), 13, name_c)
+            nw = measure_mixed(rec.name_cn, 13)[0]
+            draw_mixed(s, rec.name_en, (ir.x + 36 + nw, ir.y + 8), 10,
+                       PALETTE["ink_soft"], PALETTE["gold"])
+            # 材料
+            mats = "　".join(
+                f"{ITEMS[k].name_cn if k in ITEMS else k}"
+                f"{'✓' if self.player.count(k) >= n else ''}"
+                f"×{n}" for k, n in rec.inputs.items())
+            draw_mixed(s, mats, (ir.right - 12, ir.y + 6), 11,
+                       PALETTE["ink"] if ok else PALETTE["rose"], align="right")
+
+        draw_mixed(s, "↑↓ 选择　Enter 制作　ESC 关闭",
+                   (r.centerx, r.bottom - 28), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
+
+    def draw_quests(self, s: pygame.Surface) -> None:
+        """任务日志与成就面板。"""
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill((24, 20, 28, 140))
+        s.blit(overlay, (0, 0))
+
+        w, h = 660, 460
+        r = pygame.Rect(BASE_W // 2 - w // 2, max(16, BASE_H // 2 - h // 2), w, h)
+        panel(s, r, PALETTE["paper"], 248, PALETTE["ink"], 210,
+              accent=PALETTE["gold"])
+
+        y = rule_title(s, r.x + 26, r.y + 18, "任务与成就", "Quests & Achievements", 19)
+        draw_mixed(s, f"{len(self.achievements.unlocked)}/{len(ACHIEVEMENTS)} 成就",
+                   (r.right - 26, r.y + 26), 12, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="right")
+        divider(s, r.x + 26, y, r.right - 26)
+
+        # --- 左栏：任务 ---
+        col_w = w - 52
+        yy = y + 12
+        active = self.quests.active()
+        done = [q for q in QUEST_BY_KEY.values()
+                if self.quests.states[q.key].turned_in]
+        if active:
+            draw_mixed(s, "进行中 In Progress", (r.x + 26, yy), 13,
+                       PALETTE["ink_soft"], PALETTE["gold"])
+            yy += 22
+            for q in active[:4]:
+                st = self.quests.states[q.key]
+                for k, need in q.target.items():
+                    st.progress[k] = min(need, self.player.count(k))
+                giver = next((d.name_cn for d in NPC_DEFS
+                              if d.key == q.giver), q.giver)
+                box = pygame.Rect(r.x + 26, yy, col_w, 46)
+                panel(s, box, PALETTE["paper_warm"], 190, PALETTE["ink"], 70,
+                      radius=2, shadow=False)
+                draw_mixed(s, q.name_cn, (box.x + 12, box.y + 6), 13,
+                           PALETTE["ink"])
+                draw_mixed(s, f"委托人 {giver}", (box.x + 12, box.y + 26), 11,
+                           PALETTE["ink_soft"])
+                prog = self.quests.progress_text(q.key)
+                draw_mixed(s, prog, (box.right - 12, box.y + 8), 11,
+                           PALETTE["ink"], align="right")
+                draw_mixed(s, f"奖励 {q.reward_gold}G", (box.right - 12, box.y + 26),
+                           11, PALETTE["gold"], align="right")
+                yy += 52
+        if done:
+            yy += 6
+            draw_mixed(s, "已完成 Completed", (r.x + 26, yy), 13,
+                       PALETTE["ink_soft"], PALETTE["gold"])
+            yy += 22
+            for q in done[:3]:
+                draw_mixed(s, f"✓ {q.name_cn}", (r.x + 38, yy), 12,
+                           PALETTE["ink_soft"])
+                yy += 19
+
+        # --- 右下：成就 ---
+        ay = r.bottom - 118
+        divider(s, r.x + 26, ay - 10, r.right - 26)
+        draw_mixed(s, "成就 Achievements", (r.x + 26, ay), 13,
+                   PALETTE["ink_soft"], PALETTE["gold"])
+        ay += 20
+        for i, a in enumerate(ACHIEVEMENTS[:4]):
+            got = a.key in self.achievements.unlocked
+            col = PALETTE["ink"] if got else PALETTE["paper_dim"]
+            draw_mixed(s, f"{'★' if got else '☆'} {a.name_cn}", (r.x + 34, ay),
+                       12, col, PALETTE["gold"])
+            draw_mixed(s, a.name_en, (r.x + 168, ay + 2), 10,
+                       PALETTE["ink_soft"], PALETTE["gold"])
+            ay += 19
+
+        draw_mixed(s, "J / ESC 关闭 · J to close",
+                   (r.centerx, r.bottom - 22), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
+
+    def draw_day_end(self, s: pygame.Surface) -> None:
+        """每日结算：极简账目面板。"""
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill((20, 18, 26, 165))
+        s.blit(overlay, (0, 0))
+
+        w, h = 480, 340
+        r = pygame.Rect(BASE_W // 2 - w // 2, BASE_H // 2 - h // 2, w, h)
+        panel(s, r, PALETTE["paper"], 250, PALETTE["ink"], 210,
+              accent=PALETTE["gold"])
+        draw_mixed(s, "新的一天", (r.centerx, r.y + 24), 24, PALETTE["ink"],
+                   align="center")
+        draw_mixed(s, "A NEW DAY", (r.centerx, r.y + 56), 12,
+                   PALETTE["ink_soft"], PALETTE["gold"], align="center")
+        draw_mixed(s, self.clock_sys.date_text + " · " +
+                   WEATHER_CN.get(self.clock_sys.weather, ""),
+                   (r.centerx, r.y + 78), 13, PALETTE["ink_soft"],
+                   align="center")
+        divider(s, r.x + 40, r.y + 104, r.right - 40)
+
+        y = r.y + 118
+        crops = self.day_end_report.get("crops", [])
+        if crops:
+            draw_mixed(s, "作物生长 Crops grew", (r.x + 40, y), 13,
+                       PALETTE["ink_soft"], PALETTE["gold"])
+            y += 22
+            for key, stage in crops[:5]:
+                cd = CROPS.get(key)
+                if cd:
+                    draw_mixed(s, f"{cd.name_cn} → 阶段 {stage}",
+                               (r.x + 40, y), 13, PALETTE["ink"])
+                    y += 20
+            y += 6
+
+        draw_mixed(s, "今日收入 Earnings", (r.x + 40, y), 13,
+                   PALETTE["ink_soft"], PALETTE["gold"])
+        y += 22
+        draw_mixed(s, f"出货 {self.player.money_earned_today} G",
+                   (r.x + 40, y), 14, PALETTE["ink"])
+        y += 22
+        draw_mixed(s, f"金币总计 {self.player.gold:,} G",
+                   (r.x + 40, y), 14, PALETTE["ink"])
+
+        # 进度条
+        bar = pygame.Rect(r.x + 40, r.bottom - 54, w - 80, 5)
+        pygame.draw.rect(s, PALETTE["paper_dim"], bar)
+        ratio = min(1.0, self.player.exp / max(1, self.player.exp_next))
+        pygame.draw.rect(s, PALETTE["gold"],
+                         (bar.x, bar.y, int(bar.w * ratio), bar.h))
+        draw_mixed(s, f"Level {self.player.level}   {self.player.exp}/{self.player.exp_next}",
+                   (r.x + 40, bar.y - 20), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"])
+
+        draw_mixed(s, "按 Enter 继续 · Press Enter",
+                   (r.centerx, r.bottom - 28), 12, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
+
+    # ------------------------------------------------------------------
+    def on_click(self, pos: Tuple[int, int]) -> None:
+        """处理鼠标点击。"""
+        mx, my = pos[0] // SCALE, pos[1] // SCALE
+
+        if self.scene == Scene.INVENTORY:
+            # 找到被点击的格子
+            inv_keys = list(self.player.inventory.keys())
+            rows = max(3, min(6, ((len(inv_keys) + 9) // 10) or 1))
+            cols = 10
+            grid_h = rows * self.container.CELL + (rows - 1) * self.container.GAP
+            w = 580
+            h = 96 + grid_h + 108
+            r = pygame.Rect(BASE_W // 2 - w // 2, max(20, BASE_H // 2 - h // 2), w, h)
+            y = rule_title_y = r.y + 18 + 25
+            grid = self.container.grid_rect(r.x + 26, y + 12, cols, rows)
+            for i, k in enumerate(inv_keys):
+                cr = self.container.cell_rect(grid.x, grid.y, i)
+                if cr.collidepoint(mx, my):
+                    self.equip_or_use(k)
+                    return
+            # 快捷栏格
+            hb_y = r.bottom - 84
+            for i in range(len(self.player.hotbar)):
+                cr = pygame.Rect(r.x + 26 + i * 38, hb_y, 34, 34)
+                if cr.collidepoint(mx, my):
+                    self.player.equip_hotbar(i)
+                    return
+
+    def equip_or_use(self, key: str) -> None:
+        """背包中点击物品：工具/种子装入快捷栏，食物直接食用。"""
+        item = ITEMS.get(key)
+        if not item:
+            return
+        if item.category == "food":
+            self.player.remove_item(key, 1)
+            self.player.energy = min(self.player.max_energy,
+                                      self.player.energy + item.energy)
+            self.player.hp = min(self.player.max_hp,
+                                 self.player.hp + item.health)
+            self.audio.play("eat")
+            self.notify(f"吃下了 {item.name_cn} · Ate {item.name_en}")
+            return
+        # 放入快捷栏第一个空格
+        for i, h in enumerate(self.player.hotbar):
+            if h is None:
+                self.player.hotbar[i] = key
+                self.player.equip_hotbar(i)
+                self.audio.play("click")
+                self.notify(f"已装备 {item.name_cn} · Equipped {item.name_en}")
+                return
+        # 快捷栏已满：替换当前选中格
+        self.player.hotbar[self.player.selected] = key
+        self.player.equip_hotbar(self.player.selected)
+        self.audio.play("click")
+        self.notify(f"已装备 {item.name_cn} · Equipped {item.name_en}")
+
+    def blit_to_screen(self) -> None:
+        if self.headless:
+            return
+        scaled = pygame.transform.scale(self.canvas, self.screen.get_size())
+        self.screen.blit(scaled, (0, 0))
+        pygame.display.flip()
+
+    # ------------------------------------------------------------------
+    def run(self) -> None:
+        last = time.perf_counter()
+        while self.running:
+            now = time.perf_counter()
+            dt = min(0.05, now - last)
+            last = now
+            self.handle_events()
+            self.update(dt)
+            self.render()
+            if self.scene == Scene.DAY_END and \
+                    pygame.key.get_pressed()[pygame.K_RETURN]:
+                self.player.money_earned_today = 0
+                self.scene = Scene.PLAY
+            self.clock.tick(FPS)
+        pygame.quit()
+
+
+def main() -> None:
+    headless = "--headless" in sys.argv
+    game = Game(headless=headless)
+    game.run()
+
+
+if __name__ == "__main__":
+    main()

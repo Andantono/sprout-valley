@@ -1,0 +1,3 @@
+# Sprout Valley · 穗谷镇
+# 运行游戏只需要 pygame；其余均为标准库
+pygame>=2.5.0

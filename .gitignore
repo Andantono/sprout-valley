@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 存档与本地状态
+*.save
+.sprout_valley/
+
+# 工具产物
+screenshots/
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# 音频中间产物（正式素材保留在 assets/audio）
+*.tmp

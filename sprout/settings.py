@@ -145,6 +145,7 @@ CONTROLS: List[Tuple[str, str]] = [
     ("J", "任务与成就 Quests"),
     ("C", "图鉴 Codex"),
     ("K", "制作 Crafting"),
+    ("M", "小地图 Minimap"),
     ("F11", "全屏 Fullscreen"),
     ("Esc", "暂停 Pause"),
 ]

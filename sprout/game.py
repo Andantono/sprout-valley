@@ -69,6 +69,7 @@ from .schedule import Crafting, RECIPES, Scheduler
 from .codex import Collection
 from .settings import CONTROLS, SETTINGS, SettingsState
 from .combat import CombatSystem, SLIME_AI
+from .minimap import Minimap
 from .prefs import load_config, save_config
 from .ui import (
     ContainerUI,
@@ -357,6 +358,7 @@ class Game:
         self.collection = Collection()
         self.codex_page = 0
         self.combat = CombatSystem()
+        self.minimap = Minimap()
         self.settings_state = SettingsState()
         self.settings_return = Scene.TITLE
         self.save_slot = 0
@@ -448,6 +450,10 @@ class Game:
     # ------------------------------------------------------------------
     # 提示
     # ------------------------------------------------------------------
+    def map_defs(self) -> Dict[str, object]:
+        """返回 {key: MapDef}，供小地图与场景切换使用。"""
+        return {k: w.md for k, w in self.worlds.items()}
+
     def notify(self, text: str, dur: float = 2.4) -> None:
         self.notif = text
         self.notif_t = dur
@@ -604,6 +610,9 @@ class Game:
             elif key == pygame.K_c:
                 self.scene = Scene.CODEX
                 self.codex_page = 0
+            elif key == pygame.K_m:
+                self.minimap.show = not self.minimap.show
+                self.audio.play("click")
             elif key == pygame.K_k:
                 self.scene = Scene.CRAFT
                 self.craft_sel = 0
@@ -1148,6 +1157,14 @@ class Game:
                 self.tool_hold_t = 0.0
                 self.use_tool_at_facing()
 
+        # --- 探索记录 ---
+        pt = (p.tile_x, p.tile_y)
+        self.minimap.mark_explored(self.world_key, pt[0], pt[1])
+        for dx in range(-3, 4):
+            for dy in range(-2, 3):
+                self.minimap.mark_explored(self.world_key,
+                                           pt[0] + dx, pt[1] + dy)
+
         # --- 相机 ---
         self.update_camera(dt)
 
@@ -1480,6 +1497,11 @@ class Game:
         if self.world.md.kind not in ("interior", "mine"):
             self.weather_fx.draw(s, CACHE.misc.get("raindrop"),
                                  CACHE.misc.get("snowflake"), cam_x, cam_y)
+
+        # --- 小地图 ---
+        if self.scene == Scene.PLAY:
+            self.minimap.render(s, self.world, self.world_key, self.player,
+                                self.npcs, cam_x, cam_y, self.map_defs())
 
         # --- 钓鱼线 ---
         if self.fishing.state.active:
@@ -2329,6 +2351,26 @@ class Game:
     def on_click(self, pos: Tuple[int, int]) -> None:
         """处理鼠标点击。"""
         mx, my = self._screen_to_logic(pos)
+
+        # 小地图点击 → 快速移动 / 切场景
+        if self.scene == Scene.PLAY:
+            # 小地图用逻辑坐标绘制，检测时传逻辑坐标
+            hit = self.minimap.hit_test(self.world, (mx, my))
+            if hit:
+                tx, ty = hit
+                # 若是传送点则切换地图，否则直接走过去
+                target = self.world.warp.get((tx, ty))
+                if target:
+                    self.goto(target)
+                    self.audio.play("open")
+                    return
+                # 直接把玩家移动到点击处（已探索区域）
+                if (tx, ty) in self.minimap.explored.get(self.world_key, set()):
+                    if self.world.walkable(tx, ty):
+                        self.player.x = tx * TILE + TILE // 2
+                        self.player.y = ty * TILE + TILE // 2
+                        self.audio.play("click")
+                        return
 
         if self.scene == Scene.INVENTORY:
             # 找到被点击的格子

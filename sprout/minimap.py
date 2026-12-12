@@ -1,0 +1,196 @@
+"""
+Sprout Valley · 小地图
+=====================
+右上角显示当前地图的缩略图：
+  * 玩家位置与朝向
+  * NPC 位置
+  * 已探索区域（进入过的地块才显示细节）
+  * 可点击小地图切换场景
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Set, Tuple
+
+import pygame
+
+from .config import TILE
+from .world import Tile, World
+
+
+class Minimap:
+    """小地图管理器。"""
+
+    def __init__(self) -> None:
+        self.explored: Dict[str, Set[Tuple[int, int]]] = {}   # 地图 -> 已探索格
+        self.zoom = 1
+        self.show = True
+        self._last_x = 0
+        self._last_y = 0
+
+    def mark_explored(self, key: str, x: int, y: int) -> None:
+        self.explored.setdefault(key, set()).add((x, y))
+
+    def explored_ratio(self, key: str, world: World) -> float:
+        s = self.explored.get(key)
+        if not s:
+            return 0.0
+        total = world.w * world.h
+        return min(1.0, len(s) / max(1, total))
+
+    # ------------------------------------------------------------------
+    def render(self, surf: pygame.Surface, world: World, world_key: str,
+               player, npcs: List, cam_x: int, cam_y: int,
+               map_defs: Dict[str, object]) -> None:
+        """绘制小地图面板。"""
+        if not self.show:
+            return
+        # 缩略图尺寸：每格 2px
+        cell = 2
+        mw = world.w * cell
+        mh = world.h * cell
+        pad = 8
+        w = mw + pad * 2
+        h = mh + pad * 2 + 18
+
+        x = surf.get_width() - w - 14
+        y = 58          # 避开右上角的金币面板
+        self._last_x = x
+        self._last_y = y
+
+        # 面板底
+        panel = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.rect(panel, (245, 241, 233, 216),
+                         pygame.Rect(0, 0, w, h), border_radius=3)
+        pygame.draw.rect(panel, (40, 36, 46, 150),
+                         pygame.Rect(0, 0, w, h), 1, border_radius=3)
+        pygame.draw.line(panel, (200, 170, 96, 200),
+                         (6, 1), (w - 6, 1), 1)
+        surf.blit(panel, (x, y))
+
+        # 标题
+        from .ui import draw_mixed
+        md = map_defs.get(world_key)
+        title = getattr(md, "name_cn", world_key)
+        draw_mixed(surf, title, (x + pad, y + 5), 11, (60, 56, 66))
+        ratio = self.explored_ratio(world_key, world)
+        draw_mixed(surf, f"{int(ratio * 100)}%", (x + w - pad, y + 6), 10,
+                   (150, 120, 70), align="right")
+
+        # 地块
+        ox = x + pad
+        oy = y + 20
+        seen = self.explored.get(world_key, set())
+        for ty in range(world.h):
+            for tx in range(world.w):
+                t = world.tile(tx, ty)
+                if t == int(Tile.WATER):
+                    c = (108, 142, 168)
+                elif t in (int(Tile.CAVE), int(Tile.CAVE_WALL)):
+                    c = (86, 82, 100)
+                elif t == int(Tile.FLOOR):
+                    c = (196, 176, 150)
+                elif t == int(Tile.PATH):
+                    c = (196, 176, 148)
+                elif t in (int(Tile.FARMLAND), int(Tile.FARMLAND_WET)):
+                    c = (150, 110, 78)
+                elif t == int(Tile.STONE):
+                    c = (168, 164, 158)
+                elif t == int(Tile.WALL):
+                    c = (120, 96, 78)
+                else:
+                    c = (176, 196, 168)
+                # 未探索区域压暗
+                if (tx, ty) not in seen:
+                    c = tuple(int(v * 0.42) for v in c)
+                pygame.draw.rect(surf, c, (ox + tx * cell, oy + ty * cell,
+                                           cell, cell))
+
+        # 建筑 / 重要标记
+        for o in world.objects:
+            if o.kind in ("house", "shop"):
+                pygame.draw.rect(surf, (196, 106, 88),
+                                 (ox + o.x * cell, oy + o.y * cell,
+                                  cell + 1, cell + 1))
+            elif o.kind == "bin":
+                pygame.draw.rect(surf, (226, 186, 96),
+                                 (ox + o.x * cell, oy + o.y * cell,
+                                  cell, cell))
+
+        # NPC
+        for n in npcs:
+            if world.md.kind == "interior":
+                continue
+            pygame.draw.rect(surf, (120, 178, 208),
+                             (ox + n.tile_x * cell, oy + n.tile_y * cell,
+                              cell, cell))
+
+        # 玩家
+        px_ = ox + player.tile_x * cell
+        py_ = oy + player.tile_y * cell
+        pygame.draw.rect(surf, (250, 250, 244), (px_ - 1, py_ - 1,
+                                                  cell + 2, cell + 2))
+        pygame.draw.rect(surf, (40, 36, 46), (px_, py_, cell, cell))
+
+        # 视口框
+        vx = ox + (cam_x // TILE) * cell
+        vy = oy + (cam_y // TILE) * cell
+        vw = (surf.get_width() // TILE) * cell
+        vh = (surf.get_height() // TILE) * cell
+        pygame.draw.rect(surf, (250, 246, 236, 130),
+                         (vx, vy, vw, vh), 1)
+
+    # ------------------------------------------------------------------
+    def hit_test(self, world: World, mouse: Tuple[int, int]) -> Optional[Tuple[int, int]]:
+        """点击小地图，返回对应的地图格坐标（不在小地图上则返回 None）。"""
+        cell = 2
+        pad = 8
+        mw = world.w * cell
+        mh = world.h * cell
+        w = mw + pad * 2
+        x = self._last_x
+        y = self._last_y
+        mx, my = mouse
+        # 地图区域从标题行下方开始（标题占 20px）
+        map_top = y + 20
+        if not (x <= mx < x + w and map_top <= my < map_top + mh):
+            return None
+        tx = (mx - x - pad) // cell
+        ty = (my - map_top) // cell
+        if 0 <= tx < world.w and 0 <= ty < world.h:
+            return int(tx), int(ty)
+        return None
+
+    # ------------------------------------------------------------------
+    def draw_world_switcher(self, surf: pygame.Surface, map_defs: Dict[str, object],
+                            current: str, mouse: Tuple[int, int]) -> None:
+        """底部地图切换栏。"""
+        from .ui import draw_mixed
+        keys = [k for k in map_defs if k in ("farm", "town", "wild", "mine")]
+        if not keys:
+            return
+        slot = 62
+        gap = 6
+        total = len(keys) * slot + (len(keys) - 1) * gap
+        x0 = surf.get_width() // 2 - total // 2
+        y = 6
+        for i, k in enumerate(keys):
+            md = map_defs.get(k)
+            name = getattr(md, "name_cn", k)
+            en = getattr(md, "name_en", k)
+            r = pygame.Rect(x0 + i * (slot + gap), y, slot, 34)
+            sel = (k == current)
+            box = pygame.Surface((r.w, r.h), pygame.SRCALPHA)
+            pygame.draw.rect(box, (245, 241, 233, 224 if sel else 190),
+                             pygame.Rect(0, 0, r.w, r.h), border_radius=3)
+            pygame.draw.rect(box, (40, 36, 46, 200 if sel else 110),
+                             pygame.Rect(0, 0, r.w, r.h), 1, border_radius=3)
+            surf.blit(box, r.topleft)
+            if sel:
+                pygame.draw.rect(surf, (200, 170, 96),
+                                 (r.x + 4, r.y + r.h - 3, r.w - 8, 2))
+            draw_mixed(surf, name, (r.centerx, r.y + 4), 11,
+                       (40, 36, 46) if sel else (90, 86, 96), align="center")
+            draw_mixed(surf, en[:10], (r.centerx, r.y + 19), 9,
+                       (150, 120, 70) if sel else (160, 156, 166),
+                       align="center")

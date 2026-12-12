@@ -426,24 +426,56 @@ def gen_town(seed: int = 2) -> World:
     w.add(Object("house", 14, 30, variant=0, solid=False,
                  data={"label": "茶屋", "sub": "Tea House"}))
     w.building_doors[(14, 31)] = "teahouse"
+    # 农舍（穗谷农舍就在镇上）
+    w.add(Object("house", 20, 6, variant=3, solid=False,
+                 data={"label": "穗谷农舍", "sub": "Farm House"}))
+    w.building_doors[(20, 7)] = "farm_house"
+    # 磨坊 / 仓房 / 钟楼
+    w.add(Object("house", 6, 26, variant=1, solid=False,
+                 data={"label": "谷仓", "sub": "Granary"}))
+    w.add(Object("house", 54, 30, variant=2, solid=False,
+                 data={"label": "钟楼", "sub": "Clocktower"}))
+
+    # 广场市集摊位（用木箱与篝火表示）
+    for mx_, my_ in [(27, 19), (28, 19), (27, 25), (28, 25)]:
+        w.add(Object("chest", mx_, my_, solid=False,
+                     data={"label": "市集摊位", "sub": "Market Stall"}))
+
+    # 告示牌
+    for sx_, sy_, txt in [(30, 16, "集市公告"), (30, 28, "穗谷镇"),
+                          (12, 20, "杂货铺"), (48, 20, "工坊")]:
+        w.add(Object("sign", sx_, sy_, solid=False, data={"text": txt}))
 
     # 装饰
-    for _ in range(22):
+    for _ in range(30):
         x, y = rng.randrange(w.w), rng.randrange(w.h)
         if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
             w.add(Object("bush", x, y, variant=rng.randrange(2), solid=False))
-    for _ in range(16):
+    for _ in range(24):
         x, y = rng.randrange(w.w), rng.randrange(w.h)
         if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
             w.add(Object("tree", x, y, variant=rng.randrange(3)))
-    for _ in range(18):
+    for _ in range(26):
         x, y = rng.randrange(w.w), rng.randrange(w.h)
         if w.tile(x, y) == int(Tile.STONE) or w.tile(x, y) == int(Tile.PATH):
             continue
         if w.object_at(x, y) is None:
             w.add(Object("weed", x, y, variant=rng.randrange(3), solid=False))
-    for lx, ly in [(26, 19), (33, 19), (27, 26), (32, 26), (30, 8), (30, 36)]:
+    # 路灯：沿主路两侧
+    for lx, ly in [(26, 19), (33, 19), (27, 26), (32, 26), (30, 8), (30, 36),
+                   (24, 20), (36, 20), (24, 24), (36, 24),
+                   (30, 14), (30, 32), (28, 22), (32, 22)]:
         w.add(Object("lamp", lx, ly, solid=False))
+
+    # 广场花坛围栏
+    for fx in range(26, 35):
+        for fy in (14, 30):
+            if w.object_at(fx, fy) is None:
+                w.add(Object("fence", fx, fy, solid=False))
+    for fy in range(14, 31):
+        for fx in (25, 35):
+            if w.object_at(fx, fy) is None:
+                w.add(Object("fence", fx, fy, solid=False))
 
     # 篝火（广场东侧，避免被站在中心的玩家遮挡）
     w.add(Object("campfire", 33, 20, solid=False))
@@ -518,14 +550,14 @@ def gen_mine(seed: int = 4, depth: int = 1) -> World:
 
     # 挖掘出房间与通道
     rooms = []
-    for _ in range(14):
-        rw = rng.randint(4, 8)
-        rh = rng.randint(3, 6)
+    for _ in range(18):
+        rw = rng.randint(5, 9)
+        rh = rng.randint(4, 7)
         rx = rng.randrange(2, w.w - rw - 2)
         ry = rng.randrange(2, w.h - rh - 2)
         rooms.append((rx, ry, rw, rh))
         _rect_fill(w, rx, ry, rx + rw, ry + rh, Tile.CAVE)
-    # 房间之间连线
+    # 房间之间连线（通道宽 3 格，容得下矿石与史莱姆）
     for i in range(1, len(rooms)):
         ax, ay = rooms[i - 1][0] + rooms[i - 1][2] // 2, rooms[i - 1][1] + rooms[i - 1][3] // 2
         bx, by = rooms[i][0] + rooms[i][2] // 2, rooms[i][1] + rooms[i][3] // 2
@@ -533,6 +565,14 @@ def gen_mine(seed: int = 4, depth: int = 1) -> World:
             _rect_fill(w, min(ax, bx), ay - 1, max(ax, bx) + 1, ay + 2, Tile.CAVE)
         else:
             _rect_fill(w, ax - 1, min(ay, by), ax + 2, max(ay, by) + 1, Tile.CAVE)
+    # 额外打通几处侧向通道，避免地图过于死板
+    for _ in range(8):
+        rx, ry, rw, rh = rng.choice(rooms)
+        ex = rx + rng.choice((-1, 1)) * rng.randint(4, 9)
+        ey = ry + rng.randint(-2, rh + 2)
+        ex = max(1, min(w.w - 2, ex))
+        ey = max(1, min(w.h - 2, ey))
+        _rect_fill(w, min(rx, ex), ey, max(rx, ex) + 1, ey + 1, Tile.CAVE)
 
     # 矿洞出生点：第一个房间的中心
     if rooms:
@@ -543,7 +583,7 @@ def gen_mine(seed: int = 4, depth: int = 1) -> World:
     ore_pool = ["rock_coal", "rock_copper", "rock_iron", "rock_gold",
                 "rock_quartz", "rock_amethyst", "rock_topaz",
                 "rock_emerald", "rock_diamond"]
-    for _ in range(26 + depth * 6):
+    for _ in range(40 + depth * 10):
         x, y = rng.randrange(1, w.w - 1), rng.randrange(1, w.h - 1)
         if w.tile(x, y) != int(Tile.CAVE) or w.object_at(x, y) is not None:
             continue
@@ -551,13 +591,13 @@ def gen_mine(seed: int = 4, depth: int = 1) -> World:
         w.add(Object(ore_pool[idx], x, y, variant=0, hp=3))
 
     # 宝箱
-    for _ in range(3):
+    for _ in range(5):
         x, y = rng.randrange(2, w.w - 2), rng.randrange(2, w.h - 2)
         if w.tile(x, y) == int(Tile.CAVE) and w.object_at(x, y) is None:
             w.add(Object("chest", x, y, solid=False))
 
     # 火把：沿通道两侧点亮
-    for _ in range(10):
+    for _ in range(16):
         x, y = rng.randrange(1, w.w - 1), rng.randrange(1, w.h - 1)
         if w.tile(x, y) == int(Tile.CAVE) and w.object_at(x, y) is None:
             w.add(Object("campfire", x, y, solid=False))

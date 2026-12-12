@@ -441,10 +441,10 @@ class Game:
         self.slimes.clear()
         if self.world.md.kind != "mine":
             return
-        for _ in range(4 + self.world.md.w // 40):
+        for _ in range(7 + self.world.md.w // 25):
             x = random.uniform(TILE, self.world.w * TILE - TILE)
             y = random.uniform(TILE, self.world.h * TILE - TILE)
-            s = Slime(x, y, tier=random.choice([1, 1, 2, 3]))
+            s = Slime(x, y, tier=random.choice([1, 1, 1, 2, 2, 3]))
             self.slimes.append(s)
 
     # ------------------------------------------------------------------

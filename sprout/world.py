@@ -29,13 +29,15 @@ class Tile(enum.IntEnum):
     WALL = 7
     FARMLAND = 8
     FARMLAND_WET = 9
+    CAVE = 10         # 矿洞地面（深色岩层）
+    CAVE_WALL = 11    # 矿洞岩壁
 
 
 WALKABLE = {
     Tile.GRASS, Tile.DIRT, Tile.PATH, Tile.SAND, Tile.FLOOR,
-    Tile.FARMLAND, Tile.FARMLAND_WET, Tile.STONE,
+    Tile.FARMLAND, Tile.FARMLAND_WET, Tile.STONE, Tile.CAVE,
 }
-NON_WALKABLE = {Tile.WATER, Tile.WALL}
+NON_WALKABLE = {Tile.WATER, Tile.WALL, Tile.CAVE_WALL}
 
 # --- 水面瓦片缓存（永久，按世界坐标唯一） ---
 _WATER_CACHE: Dict[Tuple[int, int], pygame.Surface] = {}
@@ -195,6 +197,10 @@ class World:
                     img = tiles["floor"][0]
                 elif t == Tile.WALL:
                     img = tiles["wall"][0]
+                elif t == Tile.CAVE:
+                    img = tiles["cave"][0]
+                elif t == Tile.CAVE_WALL:
+                    img = tiles["cave_wall"][0]
                 elif t == Tile.FARMLAND:
                     img = tiles["farmland_dry"][0]
                 elif t == Tile.FARMLAND_WET:
@@ -508,7 +514,7 @@ def gen_mine(seed: int = 4, depth: int = 1) -> World:
     w = World(md)
     for y in range(w.h):
         for x in range(w.w):
-            w.tiles[y][x] = int(Tile.STONE)
+            w.tiles[y][x] = int(Tile.CAVE_WALL)
 
     # 挖掘出房间与通道
     rooms = []
@@ -518,15 +524,20 @@ def gen_mine(seed: int = 4, depth: int = 1) -> World:
         rx = rng.randrange(2, w.w - rw - 2)
         ry = rng.randrange(2, w.h - rh - 2)
         rooms.append((rx, ry, rw, rh))
-        _rect_fill(w, rx, ry, rx + rw, ry + rh, Tile.GRASS)
+        _rect_fill(w, rx, ry, rx + rw, ry + rh, Tile.CAVE)
     # 房间之间连线
     for i in range(1, len(rooms)):
         ax, ay = rooms[i - 1][0] + rooms[i - 1][2] // 2, rooms[i - 1][1] + rooms[i - 1][3] // 2
         bx, by = rooms[i][0] + rooms[i][2] // 2, rooms[i][1] + rooms[i][3] // 2
         if rng.random() < 0.5:
-            _rect_fill(w, min(ax, bx), ay - 1, max(ax, bx) + 1, ay + 2, Tile.GRASS)
+            _rect_fill(w, min(ax, bx), ay - 1, max(ax, bx) + 1, ay + 2, Tile.CAVE)
         else:
-            _rect_fill(w, ax - 1, min(ay, by), ax + 2, max(ay, by) + 1, Tile.GRASS)
+            _rect_fill(w, ax - 1, min(ay, by), ax + 2, max(ay, by) + 1, Tile.CAVE)
+
+    # 矿洞出生点：第一个房间的中心
+    if rooms:
+        rx, ry, rw, rh = rooms[0]
+        w.spawn = (rx + rw // 2, ry + rh // 2)
 
     # 矿石
     ore_pool = ["rock_coal", "rock_copper", "rock_iron", "rock_gold",
@@ -534,7 +545,7 @@ def gen_mine(seed: int = 4, depth: int = 1) -> World:
                 "rock_emerald", "rock_diamond"]
     for _ in range(26 + depth * 6):
         x, y = rng.randrange(1, w.w - 1), rng.randrange(1, w.h - 1)
-        if w.tile(x, y) != int(Tile.GRASS) or w.object_at(x, y) is not None:
+        if w.tile(x, y) != int(Tile.CAVE) or w.object_at(x, y) is not None:
             continue
         idx = min(len(ore_pool) - 1, int(rng.random() ** 1.6 * len(ore_pool)))
         w.add(Object(ore_pool[idx], x, y, variant=0, hp=3))
@@ -542,10 +553,26 @@ def gen_mine(seed: int = 4, depth: int = 1) -> World:
     # 宝箱
     for _ in range(3):
         x, y = rng.randrange(2, w.w - 2), rng.randrange(2, w.h - 2)
-        if w.tile(x, y) == int(Tile.GRASS) and w.object_at(x, y) is None:
+        if w.tile(x, y) == int(Tile.CAVE) and w.object_at(x, y) is None:
             w.add(Object("chest", x, y, solid=False))
 
-    w.spawn = (2, 2)
+    # 火把：沿通道两侧点亮
+    for _ in range(10):
+        x, y = rng.randrange(1, w.w - 1), rng.randrange(1, w.h - 1)
+        if w.tile(x, y) == int(Tile.CAVE) and w.object_at(x, y) is None:
+            w.add(Object("campfire", x, y, solid=False))
+
+    # 史莱姆（由 Game.summon_slimes 负责，这里不放）
+    # 出生点：找第一个可站立的洞穴格
+    spawn_set = False
+    for rx, ry, rw, rh in rooms:
+        cx, cy = rx + rw // 2, ry + rh // 2
+        if w.tile(cx, cy) == int(Tile.CAVE):
+            w.spawn = (cx, cy)
+            spawn_set = True
+            break
+    if not spawn_set:
+        w.spawn = (2, 2)
     return w
 
 

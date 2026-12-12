@@ -68,6 +68,7 @@ from .quests import (
 from .schedule import Crafting, RECIPES, Scheduler
 from .codex import Collection
 from .settings import CONTROLS, SETTINGS, SettingsState
+from .combat import CombatSystem, SLIME_AI
 from .prefs import load_config, save_config
 from .ui import (
     ContainerUI,
@@ -355,6 +356,7 @@ class Game:
         self.craft_station = ""
         self.collection = Collection()
         self.codex_page = 0
+        self.combat = CombatSystem()
         self.settings_state = SettingsState()
         self.settings_return = Scene.TITLE
         self.save_slot = 0
@@ -994,19 +996,18 @@ class Game:
             return
         # 攻击
         for s in self.slimes:
+            if s.dead:
+                continue
             if abs(s.tile_x - p.tile_x) <= 1 and abs(s.tile_y - p.tile_y) <= 1:
-                dmg = 8 + p.level * 2
-                s.hp -= dmg
+                # 有剑则伤害更高
+                has_sword = "sword" in p.inventory
+                dmg = (14 + p.level * 3) if has_sword else (8 + p.level * 2)
+                drop = self.combat.damage_slime(s, dmg, p)
                 self.audio.play("hit")
                 self.particles.burst(s.x, s.y - 8, "hit", None)
-                if s.hp <= 0:
-                    s.dead = True
-                    drops = ["coal", "copper_ore", "iron_ore"]
-                    got = random.choice(drops)
-                    p.add_item(got, 1)
-                    self.particles.float_text(s.x, s.y - 20, f"+{ITEMS[got].name_cn}",
-                                              PALETTE["gold"])
-                    p.gain_exp(10)
+                if drop:
+                    self.notify(f"击杀了史莱姆！获得 {ITEMS[drop].name_cn}", 2.0)
+                    self.audio.play("harvest")
                 return
         # 使用工具攻击/钓鱼
         if p.use_tool() == "rod":
@@ -1108,6 +1109,7 @@ class Game:
             pass
 
         self.particles.update(dt)
+        self.combat.update(dt)
 
     def update_play(self, dt: float) -> None:
         p = self.player
@@ -1182,18 +1184,20 @@ class Game:
             if s.dead:
                 self.slimes.remove(s)
                 continue
-            s.update(p, self.world, dt)
-            # 接触伤害
-            if abs(s.tile_x - p.tile_x) <= 0 and abs(s.tile_y - p.tile_y) <= 0:
-                if self.frame % 40 == 0:
-                    p.hp = max(0, p.hp - s.damage)
+            # 史莱姆 AI（idle → windup → charge → recover）
+            ev = self.combat.update_slime(s, p, self.world, dt)
+            if ev == "attack":
+                ai = SLIME_AI.get(s.tier, SLIME_AI[1])
+                if self.combat.damage_player(p, ai["damage"], s.x, s.y, self.world):
                     self.audio.play("hit")
                     self.particles.burst(p.x, p.y - 8, "hit", None)
+                    self.notify(f"被史莱姆撞到了！-{ai['damage']}", 1.4)
                     if p.hp <= 0:
                         p.hp = p.max_hp
                         p.energy = 0
                         p.x = self.world.spawn[0] * TILE + 8
                         p.y = self.world.spawn[1] * TILE + 8
+                        self.goto("farm")
                         self.notify("体力耗尽，晕倒了…")
 
         # --- 钓鱼 ---
@@ -1359,6 +1363,7 @@ class Game:
             self.draw_day_end(s)
 
         self.particles.draw(s, int(self.cam_x), int(self.cam_y))
+        self.draw_damage_numbers(s)
 
         # 睡眠过场文字
         if self.scene == Scene.SLEEP:
@@ -1371,6 +1376,19 @@ class Game:
             s.blit(veil, (0, 0))
 
         self.blit_to_screen()
+
+    def draw_damage_numbers(self, s: pygame.Surface) -> None:
+        """飘出的伤害数字。"""
+        for n in self.combat.damage_numbers:
+            a = int(255 * min(1.0, n.life / n.max_life))
+            size = 15 if n.crit else 13
+            txt = n.text
+            if n.crit:
+                # 暴击加一个描边突出
+                draw_mixed(s, txt, (n.x - self.cam_x + 1, n.y - self.cam_y + 1),
+                           size, (60, 40, 40), align="center")
+            draw_mixed(s, txt, (n.x - self.cam_x, n.y - self.cam_y),
+                       size, (*n.color, a), align="center")
 
     def draw_sleep_overlay(self, s: pygame.Surface) -> None:
         """入睡过场：黑幕渐显，中央浮出「晚安」。"""
@@ -1421,12 +1439,27 @@ class Game:
             elif kind == "slime":
                 from .entities import draw_entity
                 fr = self.slime_frames.get(ent.tier, self.slime_frames[1])
-                img = fr[int(ent.anim_t * 8) % len(fr)]
+                img = fr[int(ent.anim_t * 8) % len(fr)].copy()
+                # 受击闪白
+                flash = self.combat.flash_of(ent)
+                if flash > 0:
+                    img.fill((255, 240, 236, 0),
+                             special_flags=pygame.BLEND_RGB_MAX)
+                    ov = pygame.Surface(img.get_size(), pygame.SRCALPHA)
+                    ov.fill((255, 250, 245, int(200 * min(1, flash / 0.18))))
+                    img.blit(ov, (0, 0))
                 sx = int(ent.x - cam_x)
                 sy = int(ent.y - cam_y)
                 sh = pygame.Surface((12, 5), pygame.SRCALPHA)
                 pygame.draw.ellipse(sh, (20, 18, 24, 70), pygame.Rect(0, 0, 12, 5))
                 s.blit(sh, (sx - 6, sy - 3))
+                # 蓄力时闪烁提示
+                state = getattr(ent, "ai_state", "idle")
+                if state == "windup":
+                    warn = pygame.Surface((16, 16), pygame.SRCALPHA)
+                    pygame.draw.circle(warn, (226, 120, 110, 160),
+                                       (8, 8), 7, 2)
+                    s.blit(warn, (sx - 8, sy - 26))
                 s.blit(img, (sx - img.get_width() // 2, sy - img.get_height() + 4))
             else:
                 from .entities import draw_entity
@@ -1435,9 +1468,10 @@ class Game:
         # --- 光照叠加 ---
         self.draw_lighting(s)
 
-        # --- 天气 ---
-        self.weather_fx.draw(s, CACHE.misc.get("raindrop"),
-                             CACHE.misc.get("snowflake"), cam_x, cam_y)
+        # --- 天气（室内与矿洞不显示天气粒子）---
+        if self.world.md.kind not in ("interior", "mine"):
+            self.weather_fx.draw(s, CACHE.misc.get("raindrop"),
+                                 CACHE.misc.get("snowflake"), cam_x, cam_y)
 
         # --- 钓鱼线 ---
         if self.fishing.state.active:
@@ -1525,9 +1559,33 @@ class Game:
                                PALETTE["ink"], align="center")
 
     def draw_lighting(self, s: pygame.Surface) -> None:
-        """昼夜光照：颜色叠加 + 夜晚暗角。"""
+        """昼夜光照：颜色叠加 + 夜晚暗角。矿洞用固定的昏暗环境光。"""
         c = self.clock_sys
         m = c.minute
+
+        # --- 矿洞：恒定的昏暗冷光 + 玩家周围的光晕 ---
+        if self.world.md.kind == "mine":
+            dark = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+            dark.fill((26, 28, 52, 150))
+            s.blit(dark, (0, 0))
+            # 玩家提灯的光晕
+            glow = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+            px_, py_ = int(self.player.x - self.cam_x), int(self.player.y - self.cam_y)
+            for r in range(150, 0, -6):
+                a = int(30 * (1 - r / 150))
+                pygame.draw.circle(glow, (255, 228, 160, a), (px_, py_ - 10), r)
+            s.blit(glow, (0, 0))
+            # 火把光晕
+            for o in self.world.objects:
+                if o.kind in ("lamp", "campfire"):
+                    gx = o.x * TILE + TILE // 2 - int(self.cam_x)
+                    gy = o.y * TILE + TILE // 2 - int(self.cam_y)
+                    for r in range(84, 0, -6):
+                        a = int(40 * (1 - r / 84))
+                        pygame.draw.circle(glow, (255, 210, 130, a), (gx, gy), r)
+            s.blit(glow, (0, 0))
+            return
+
         # 关键时间点
         keyframes = [
             (0, (40, 48, 92, 190)),

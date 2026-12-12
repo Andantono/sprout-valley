@@ -247,6 +247,56 @@ def tile_water(frame: int) -> pygame.Surface:
     return water_surface_at(0, 0)
 
 
+def tile_cave() -> pygame.Surface:
+    """矿洞地面：深色岩层，带碎石与裂隙。"""
+    rng = random.Random(9182)
+    s = new_surface(TILE, TILE)
+    base = (104, 98, 112)
+    rect(s, 0, 0, TILE, TILE, base)
+    # 岩层纹理
+    for _ in range(14):
+        x, y = rng.randrange(TILE), rng.randrange(TILE)
+        px(s, x, y, shade(base, 1.14))
+    for _ in range(10):
+        x, y = rng.randrange(TILE), rng.randrange(TILE)
+        px(s, x, y, shade(base, 0.84))
+    # 裂隙
+    for _ in range(2):
+        x = rng.randrange(1, TILE - 1)
+        y = rng.randrange(1, TILE - 4)
+        for k in range(rng.randint(3, 6)):
+            px(s, x, y + k, shade(base, 0.7))
+            if rng.random() < 0.4:
+                x += rng.choice((-1, 0, 1))
+    # 小碎石
+    for _ in range(3):
+        x, y = rng.randrange(TILE), rng.randrange(TILE)
+        px(s, x, y, shade(base, 1.3))
+        px(s, x + 1, y, shade(base, 1.16))
+    return s
+
+
+def tile_cave_wall() -> pygame.Surface:
+    """矿洞岩壁：粗糙的深色岩块。"""
+    rng = random.Random(4481)
+    s = new_surface(TILE, TILE)
+    base = (74, 70, 86)
+    rect(s, 0, 0, TILE, TILE, base)
+    # 大块岩石分割
+    for _ in range(6):
+        x, y = rng.randrange(TILE), rng.randrange(TILE)
+        w = rng.randint(3, 7)
+        h = rng.randint(3, 6)
+        c = shade(base, rng.uniform(0.86, 1.24))
+        rect(s, x, y, w, h, c)
+        rect(s, x, y, w, 1, shade(c, 1.16))
+        rect(s, x, y + h - 1, w, 1, shade(c, 0.8))
+    for _ in range(12):
+        x, y = rng.randrange(TILE), rng.randrange(TILE)
+        px(s, x, y, shade(base, 0.72))
+    return s
+
+
 def tile_stone() -> pygame.Surface:
     """石板地：暖灰色石块铺装，用于广场。"""
     rng = random.Random(555)
@@ -1071,6 +1121,8 @@ class AssetCache:
         self.tiles["farmland_dry"] = [tile_farmland(True)]
         self.tiles["farmland_wet"] = [tile_farmland(False)]
         self.tiles["sand"] = [tile_path()]
+        self.tiles["cave"] = [tile_cave()]
+        self.tiles["cave_wall"] = [tile_cave_wall()]
 
     # -- crops --
     def _build_crops(self) -> None:

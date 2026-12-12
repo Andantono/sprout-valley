@@ -350,6 +350,14 @@ def build_sfx() -> dict:
     s["swing"] = sfx_noise_burst(0.12, 0.26, lowpass=2.8, seed=149, decay=4.2)
     # 升级 / 成就完成的提示音（比 levelup 更短促）
     s["chime"] = sfx_chord([659.25, 987.77], 0.36, 0.18)
+
+    # --- 天气 ---
+    # 雷声：低频轰鸣 + 缓慢衰减，带一点回响感
+    s["thunder"] = sfx_noise_burst(1.5, 0.5, lowpass=0.35, seed=157, decay=1.1)
+    # 雨声：持续的低频沙沙
+    s["rain_loop"] = sfx_noise_burst(2.4, 0.16, lowpass=0.5, seed=163, decay=0.35)
+    # 风声：呼啸的宽带噪声
+    s["wind"] = sfx_noise_burst(1.8, 0.2, lowpass=1.6, seed=167, decay=0.5)
     return s
 
 

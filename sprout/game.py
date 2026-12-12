@@ -46,7 +46,6 @@ from .systems import (
     Interaction,
     Shop,
     Social,
-    WeatherFX,
     advance_day,
     forage_object,
     harvest_plot,
@@ -69,8 +68,18 @@ from .schedule import Crafting, RECIPES, Scheduler
 from .codex import Collection
 from .settings import CONTROLS, SETTINGS, SettingsState
 from .combat import CombatSystem, SLIME_AI
+from .lighting import (
+    SCENE_GRADE,
+    Ambient,
+    LightEngine,
+    apply_weather_grade,
+    darkness_of,
+    grade_at,
+    time_darkness,
+)
 from .minimap import Minimap
 from .prefs import load_config, save_config
+from .weather import WeatherFX
 from .ui import (
     ContainerUI,
     HUD,
@@ -320,6 +329,8 @@ class Game:
         # 系统
         self.clock_sys = Clock()
         self.weather_fx = WeatherFX()
+        # 闪电时触发雷声
+        self.weather_fx.on_thunder = lambda: self.audio.play("thunder")
         self.fishing = Fishing()
         self.social = Social()
         self.shop = Shop()
@@ -386,9 +397,14 @@ class Game:
         # 弹窗画面缓存（动画结束后复用，避免每帧重绘）
         self._panel_buf = None
         self._panel_buf_scene = ""
-        # 光照贴图缓存（暗角 / 灯光光晕）
-        self._vig_cache = None
-        self._halo_cache = None
+        # 光照引擎：射线投射 + 可见性多边形
+        self.light_engine = LightEngine()
+        self.ambient = Ambient(BASE_W, BASE_H)
+        # 落地阴影缓存（按宽度）
+        self._shadow_cache: Dict[int, pygame.Surface] = {}
+        # 天气环境音状态
+        self._weather_snd = ""
+        self._weather_snd_t = 0.0
         self.settings_return = Scene.TITLE
         self.save_slot = 0
         # 读取上次保存的偏好
@@ -510,6 +526,8 @@ class Game:
         self.player.y = wy * TILE + TILE // 2
         self.summon_slimes()
         self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
+        # 换地图后重建遮挡网格与光池
+        self.light_engine.set_world(self.world, key)
 
     def exit_interior(self) -> None:
         """从室内场景走出，回到进入时的地图位置。"""
@@ -770,6 +788,8 @@ class Game:
             self.npcs.append(NPC(d, d.home[0] * TILE + 8, d.home[1] * TILE + 8))
         self.scene = Scene.PLAY
         self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
+        # 重建地图后同步光照遮挡网格
+        self.light_engine.set_world(self.world, "farm")
         self.notify("新的一天开始了 · A New Day")
 
     # ------------------------------------------------------------------
@@ -1274,7 +1294,15 @@ class Game:
         self.update_music()
 
         # --- 天气 ---
-        self.weather_fx.update(dt, BASE_W, BASE_H)
+        self.weather_fx.update(dt, BASE_W, BASE_H, int(self.cam_x),
+                               int(self.cam_y), self.world.w * TILE,
+                               self.world.h * TILE)
+
+        # --- 遮挡网格：砍树/挖矿后物件数量变化，需要重建 ---
+        self.light_engine.refresh(self.world)
+
+        # --- 天气环境音 ---
+        self.update_weather_audio(dt)
 
         # --- NPC（按日程移动）---
         if self.world.md.kind in ("farm", "town", "wild"):
@@ -1407,6 +1435,28 @@ class Game:
         night = c.phase in ("night", "late_night", "dusk")
         suffix = "night" if night else "day"
         self.audio.play_music(f"{c.season}_{suffix}")
+
+    def update_weather_audio(self, dt: float) -> None:
+        """环境音：雨天沙沙、大风呼啸，间歇播放。"""
+        if self.world.md.kind in ("mine", "interior"):
+            self._weather_snd = ""
+            self._weather_snd_t = 0.0
+            return
+        w = self.clock_sys.weather
+        name = ""
+        if w in ("rain", "storm"):
+            name = "rain_loop"
+        elif w == "wind":
+            name = "wind"
+        if name != self._weather_snd:
+            self._weather_snd = name
+            self._weather_snd_t = 0.0
+        if not name:
+            return
+        self._weather_snd_t -= dt
+        if self._weather_snd_t <= 0.0:
+            self._weather_snd_t = random.uniform(4.5, 8.0)
+            self.audio.play(name)
 
     def begin_sleep(self) -> None:
         """开始睡觉：先淡出画面，进入过场，再做结算。"""
@@ -1601,6 +1651,13 @@ class Game:
         self.world.draw_plots(s, int(self.cam_x), int(self.cam_y), CROP_ART,
                               BASE_W, BASE_H)
 
+        cam_x, cam_y = int(self.cam_x), int(self.cam_y)
+        outdoor = self.world.md.kind not in ("interior", "mine")
+
+        # --- 天气地面层（雨点涟漪 / 云影），落在地面上 ---
+        if outdoor:
+            self.weather_fx.draw_ground(s, cam_x, cam_y)
+
         # --- 深度排序绘制（2.5D 关键）---
         drawables = []
         for o in self.world.objects:
@@ -1614,7 +1671,6 @@ class Game:
         drawables.append((self.player.depth, "player", self.player))
         drawables.sort(key=lambda t: t[0])
 
-        cam_x, cam_y = int(self.cam_x), int(self.cam_y)
         for _, kind, ent in drawables:
             if kind == "obj":
                 self.draw_object(s, ent, cam_x, cam_y)
@@ -1650,13 +1706,19 @@ class Game:
                 from .entities import draw_entity
                 draw_entity(s, ent, cam_x, cam_y, self.player_frames)
 
-        # --- 光照叠加 ---
+        # --- 天气前景层（雨丝 / 雪花 / 落叶 / 尘埃）---
+        # 放在光照之前，让夜色同样作用于这些粒子
+        if outdoor:
+            self.weather_fx.draw_front(s, CACHE.misc.get("raindrop"),
+                                       CACHE.misc.get("snowflake"),
+                                       cam_x, cam_y)
+
+        # --- 光照：环境色(乘) + 光线追踪光池(加) + 暗角 ---
         self.draw_lighting(s)
 
-        # --- 天气（室内与矿洞不显示天气粒子）---
-        if self.world.md.kind not in ("interior", "mine"):
-            self.weather_fx.draw(s, CACHE.misc.get("raindrop"),
-                                 CACHE.misc.get("snowflake"), cam_x, cam_y)
+        # --- 闪电：全屏泛白，叠在最上层 ---
+        if outdoor:
+            self.weather_fx.draw_flash(s, cam_x, cam_y)
 
         # --- 小地图 ---
         if self.scene == Scene.PLAY:
@@ -1714,14 +1776,12 @@ class Game:
 
         sx = o.x * TILE + TILE // 2 - img.get_width() // 2
         sy = o.y * TILE + TILE - img.get_height()
-        # 阴影
+        # 阴影：贴在物件底部。注意要减去相机偏移，
+        # 否则阴影会停在世界坐标上，不随画面滚动。
         if o.kind in ("tree", "fruit_tree", "pine", "house", "shop", "bush"):
-            sh = pygame.Surface((max(10, img.get_width() // 2), 6),
-                                pygame.SRCALPHA)
-            pygame.draw.ellipse(sh, (20, 18, 24, 55),
-                                pygame.Rect(0, 0, sh.get_width(), 6))
-            s.blit(sh, (sx + img.get_width() // 2 - sh.get_width() // 2,
-                        o.y * TILE + TILE - 5))
+            sh = self._ground_shadow(img.get_width())
+            s.blit(sh, (sx + img.get_width() // 2 - sh.get_width() // 2 - cam_x,
+                        o.y * TILE + TILE - 5 - cam_y))
         s.blit(img, (sx - cam_x, sy - cam_y))
 
         # 交互提示
@@ -1749,100 +1809,51 @@ class Game:
                                PALETTE["ink"], align="center")
 
     def draw_lighting(self, s: pygame.Surface) -> None:
-        """昼夜光照：颜色叠加 + 夜晚暗角。矿洞用固定的昏暗环境光。"""
+        """昼夜光照：环境色乘法 + 光线追踪光池 + 暗角。
+
+        * 环境色把整幅画面压暗并偏色（乘法混合，保留色相饱和度）
+        * 光池由光线投射生成可见性多边形，障碍物后方是真实的阴影
+        * 暗角只在夜间出现，进一步拉开对比
+        """
         c = self.clock_sys
-        m = c.minute
+        kind = self.world.md.kind
 
-        # --- 矿洞：恒定的昏暗冷光 + 玩家周围的光晕 ---
-        if self.world.md.kind == "mine":
-            dark = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-            dark.fill((26, 28, 52, 150))
-            s.blit(dark, (0, 0))
-            # 玩家提灯的光晕
-            glow = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-            px_, py_ = int(self.player.x - self.cam_x), int(self.player.y - self.cam_y)
-            for r in range(150, 0, -6):
-                a = int(30 * (1 - r / 150))
-                pygame.draw.circle(glow, (255, 228, 160, a), (px_, py_ - 10), r)
-            s.blit(glow, (0, 0))
-            # 火把光晕（预渲染贴图）
-            halo = self._halo_surface()
-            for o in self.world.objects:
-                if o.kind in ("lamp", "campfire"):
-                    gx = o.x * TILE + TILE // 2 - int(self.cam_x)
-                    gy = o.y * TILE + TILE // 2 - int(self.cam_y)
-                    if -70 < gx < BASE_W + 70 and -70 < gy < BASE_H + 70:
-                        s.blit(halo, (gx - halo.get_width() // 2,
-                                      gy - halo.get_height() // 2))
-            return
+        # --- 环境色 ---
+        if kind == "mine":
+            grade = SCENE_GRADE["mine"]
+        elif kind == "interior":
+            grade = SCENE_GRADE["interior"]
+        else:
+            grade = apply_weather_grade(grade_at(c.minute), c.weather)
+        # 灯光只跟随昼夜，不跟随天气（雨天正午不该点灯）
+        darkness = time_darkness(c.minute) if kind not in ("mine", "interior") \
+            else 1.0
+        # 环境色与暗角合并成一次全屏乘法
+        self.ambient.apply(s, grade)
 
-        # 关键时间点
-        keyframes = [
-            (0, (40, 48, 92, 190)),
-            (5 * 60, (44, 52, 96, 185)),
-            (6 * 60, (120, 110, 140, 110)),
-            (8 * 60, (255, 235, 190, 26)),
-            (12 * 60, (255, 250, 220, 18)),
-            (17 * 60, (255, 214, 160, 40)),
-            (19 * 60, (150, 100, 130, 120)),
-            (21 * 60, (46, 50, 96, 185)),
-            (26 * 60, (38, 46, 90, 195)),
-        ]
-        col = keyframes[-1][1]
-        for i in range(len(keyframes) - 1):
-            t0, c0 = keyframes[i]
-            t1, c1 = keyframes[i + 1]
-            if t0 <= m <= t1:
-                tt = (m - t0) / max(1, t1 - t0)
-                col = tuple(int(c0[j] + (c1[j] - c0[j]) * tt) for j in range(4))
-                break
-        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        overlay.fill(col)
-        s.blit(overlay, (0, 0))
-
-        # 夜晚暗角 —— 用预渲染的径向暗角图，避免每帧画 10 个大矩形
-        if col[3] > 120:
-            vig = self._vignette_surface()
-            s.blit(vig, (0, 0))
-
-        # 夜晚灯光光晕 —— 每盏灯 blit 一张预渲染的光晕贴图
-        if c.phase in ("night", "late_night", "dusk"):
-            halo = self._halo_surface()
-            for o in self.world.objects:
-                if o.kind in ("lamp", "campfire"):
-                    gx = o.x * TILE + TILE // 2 - int(self.cam_x)
-                    gy = o.y * TILE + TILE // 2 - int(self.cam_y)
-                    if -70 < gx < BASE_W + 70 and -70 < gy < BASE_H + 70:
-                        s.blit(halo, (gx - halo.get_width() // 2,
-                                      gy - halo.get_height() // 2))
+        # --- 光池（加法混合）---
+        lights = self.light_engine.collect(self.world, self.player, darkness)
+        self.light_engine.draw(s, lights, int(self.cam_x), int(self.cam_y),
+                               self.frame)
 
     def _vignette_surface(self) -> pygame.Surface:
         """预渲染的夜间暗角（半透明，越靠边越暗）。"""
-        if self._vig_cache is not None:
-            return self._vig_cache
-        vig = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        for i in range(10):
-            a = int((i + 1) * 255 * 0.035)
-            pygame.draw.rect(vig, (18, 16, 30, a),
-                             pygame.Rect(i * 9, i * 6,
-                                         BASE_W - i * 18, BASE_H - i * 12))
-        self._vig_cache = vig
-        return vig
+        return self.ambient._vignette_mask()
 
-    def _halo_surface(self) -> pygame.Surface:
-        """预渲染的灯光光晕（径向渐变）。"""
-        if self._halo_cache is not None:
-            return self._halo_cache
-        r = 56
-        size = r * 2
-        halo = pygame.Surface((size, size), pygame.SRCALPHA)
-        steps = 14
-        for i in range(steps):
-            rr = int(r * (1 - i / steps))
-            a = int(26 * (i + 1) / steps)
-            pygame.draw.circle(halo, (255, 226, 150, a), (r, r), rr)
-        self._halo_cache = halo
-        return halo
+    def _ground_shadow(self, width: int) -> pygame.Surface:
+        """按宽度缓存的落地阴影（椭圆，柔边）。"""
+        key = max(10, width // 2)
+        sh = self._shadow_cache.get(key)
+        if sh is None:
+            w = key
+            sh = pygame.Surface((w, 7), pygame.SRCALPHA)
+            # 柔边椭圆：分两层叠加，中间实、边缘淡
+            pygame.draw.ellipse(sh, (18, 16, 26, 42),
+                                pygame.Rect(0, 1, w, 5))
+            pygame.draw.ellipse(sh, (18, 16, 26, 34),
+                                pygame.Rect(2, 2, max(1, w - 4), 3))
+            self._shadow_cache[key] = sh
+        return sh
 
     def draw_dialog(self, s: pygame.Surface) -> None:
         """对话框：纸色面板 + 衬线中英混排 + 打字机效果。

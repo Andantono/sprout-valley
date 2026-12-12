@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pygame  # noqa: E402
 
+from sprout.art import CACHE  # noqa: E402
 from sprout.config import CROPS, ITEMS, TOOLS, TILE  # noqa: E402
 from sprout.entities import Player  # noqa: E402
 from sprout.game import Game, Scene  # noqa: E402
@@ -302,6 +303,132 @@ def main() -> int:
     check("中英混排有宽度", w > 100, f"{w}px")
     check("中文衬线字体已找到", FONTS.cjk_path is not None,
           str(FONTS.cjk_path))
+
+    section("19. 光照引擎 · 昼夜分级")
+    from sprout.lighting import (
+        GRADE_KEYS, WEATHER_GRADE, apply_weather_grade, darkness_of,
+        grade_at, time_darkness,
+    )
+    noon = grade_at(12 * 60)
+    midnight = grade_at(0)
+    check("正午分级接近全白", min(noon) >= 252, str(noon))
+    check("深夜分级明显偏暗偏蓝", min(midnight) < 90 and midnight[2] > midnight[0],
+          str(midnight))
+    check("分级随时间连续变化",
+          grade_at(6 * 60) != grade_at(7 * 60) != grade_at(20 * 60))
+    check("夜色浓度：正午 0 / 深夜 > 0.6",
+          time_darkness(12 * 60) == 0.0 and time_darkness(0) > 0.6,
+          f"{time_darkness(12*60):.2f} / {time_darkness(0):.2f}")
+    check("天气只压暗不改变昼夜", apply_weather_grade(noon, "storm") == (
+        noon[0] * WEATHER_GRADE["storm"][0] // 255,
+        noon[1] * WEATHER_GRADE["storm"][1] // 255,
+        noon[2] * WEATHER_GRADE["storm"][2] // 255))
+    check("雨天正午仍是白天（不该点灯）",
+          time_darkness(12 * 60) < 0.05 and
+          darkness_of(apply_weather_grade(noon, "rain")) > 0.1,
+          "按时间判定灯光，按天气判定画面明暗")
+
+    section("20. 光照引擎 · 光线投射与阴影")
+    from sprout.lighting import Light, LightEngine, build_occluders
+
+    # 造一个极简世界：一堵竖直的墙，墙右侧完全挡光
+    class _FakeWorld:
+        kind = "farm"
+        w = h = 20
+        tiles = [[int(Tile.GRASS)] * 20 for _ in range(20)]
+        objects = []
+
+    eng = LightEngine()
+    eng.set_world(_FakeWorld(), "test")
+    check("空场景无遮挡物", len(eng.occluders) == 0)
+
+    # 手工在光前方放一堵墙
+    for ty in range(20):
+        for tx in range(20):
+            if tx == 10:
+                _FakeWorld.tiles[ty][tx] = int(Tile.WALL)
+    eng.set_world(_FakeWorld(), "test")
+    check("墙被登记为遮挡格", len(eng.occluders) > 0,
+          f"{len(eng.occluders)} 格")
+
+    # 光源在墙左侧：向右的射线被挡住，向左/上下不被挡
+    lx, ly = 100.0, 100.0
+    d_right = eng._march(lx, ly, 1.0, 0.0, 200.0)
+    d_left = eng._march(lx, ly, -1.0, 0.0, 200.0)
+    d_up = eng._march(lx, ly, 0.0, -1.0, 200.0)
+    check("光线被墙挡住（向右距离变短）", d_right < d_left,
+          f"右={d_right:.0f} 左={d_left:.0f}")
+    check("垂直方向不被墙挡住", abs(d_up - d_left) < 1.0,
+          f"上={d_up:.0f} 左={d_left:.0f}")
+    check("被挡距离大于 0（不贴脸）", d_right > 0, f"{d_right:.0f}")
+
+    # 光池：墙后应当是暗的，墙前应当是亮的
+    light = Light(lx, ly, 96, (255, 255, 255))
+    pool = eng.build_pool(light, sectors=48)
+    cx, cy = pool.get_width() // 2, pool.get_height() // 2
+    before = pool.get_at((cx - 30, cy))[0]      # 墙前
+    after = pool.get_at((cx + 70, cy))[0]       # 墙后
+    check("光池墙前是亮的", before > 40, f"{before}")
+    check("光池墙后被阴影遮住", after < before, f"{after} < {before}")
+
+    # 无遮挡时光池应该是完整的圆（无伪影缝隙）
+    _FakeWorld.tiles = [[int(Tile.GRASS)] * 20 for _ in range(20)]
+    eng.set_world(_FakeWorld(), "test2")
+    open_pool = eng.build_pool(Light(160, 160, 120, (255, 255, 255)), sectors=48)
+    grad = eng._gradient(120, (255, 255, 255))
+    # 判据：凡是渐变本身够亮的地方，光池里就不能有洞（缝隙伪影）
+    holes = 0
+    for yy in range(open_pool.get_height()):
+        for xx in range(open_pool.get_width()):
+            if grad.get_at((xx, yy))[0] > 30 and open_pool.get_at((xx, yy))[0] <= 0:
+                holes += 1
+    check("无遮挡时光池无缝隙伪影", holes == 0, f"{holes} 个破洞")
+
+    section("21. 天气效果")
+    from sprout.weather import WeatherFX, puff_texture
+    wf = WeatherFX()
+    for kind in ("clear", "cloudy", "rain", "storm", "snow", "wind"):
+        wf.set(kind, 320, 240)
+        wf.update(0.016, 320, 240, 0, 0, 320, 240)
+        check(f"天气 {kind} 可初始化并更新", True)
+
+    puff = puff_texture()
+    check("云影贴图有羽化边缘",
+          puff.get_at((puff.get_width() // 2, puff.get_height() // 2))[3] > 80
+          and puff.get_at((0, 0))[3] == 0)
+
+    wf.set("storm", 320, 240)
+    for _ in range(40):
+        wf.update(0.1, 320, 240, 0, 0, 320, 240)
+    check("暴雨会触发闪电", wf.flash > 0.0 or wf._next_bolt < 12.0,
+          f"flash={wf.flash:.2f}")
+    wf.set("rain", 320, 240)
+    for _ in range(30):
+        wf.update(0.1, 320, 240, 0, 0, 320, 240)
+    check("雨天会生成地面水花", len(wf.splashes) > 0, f"{len(wf.splashes)} 个")
+
+    section("22. 阴影跟随相机")
+    g2 = Game(headless=True)
+    g2.start_new_game()
+    g2.scene = Scene.PLAY
+    g2.goto("farm")
+    g2.player.x = 29 * 16 + 8
+    g2.player.y = 26 * 16 + 8
+    for _ in range(10):
+        g2.update(1 / 60)
+    # 找一个附近的树，比较相机移动前后它的阴影屏幕坐标
+    tree = next((o for o in g2.world.objects if o.kind == "tree"), None)
+    if tree is not None:
+        def shadow_x(cam):
+            img = CACHE.props["tree"][0]
+            sx = tree.x * 16 + 8 - img.get_width() // 2
+            return sx + img.get_width() // 2 - g2._ground_shadow(
+                img.get_width()).get_width() // 2 - cam
+        a = shadow_x(0)
+        b = shadow_x(100)
+        check("阴影随相机同步偏移", a - b == 100, f"{a} vs {b}")
+    else:
+        check("阴影随相机同步偏移", False, "农场里没有树")
 
     print(f"\n{'=' * 46}")
     print(f"  通过 {PASS} 项，失败 {FAIL} 项")

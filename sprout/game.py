@@ -319,6 +319,7 @@ class Game:
         self.fade_alpha = 0
         self.fade_dir = 0
         self.fade_cb = None
+        self.sleep_phase = 0.0
         self.title_t = 0.0
         self.menu = Menu([
             ("开始新游戏", "New Game", "new"),
@@ -550,6 +551,12 @@ class Game:
                 self.codex_page = max(0, self.codex_page - 1)
             elif key in (pygame.K_RIGHT, pygame.K_d):
                 self.codex_page = min(len(CODEX_PAGES) - 1, self.codex_page + 1)
+            return
+
+        if self.scene == Scene.DAY_END:
+            if key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_ESCAPE):
+                self.player.money_earned_today = 0
+                self.scene = Scene.PLAY
             return
 
         if self.scene == Scene.SETTINGS:
@@ -872,7 +879,7 @@ class Game:
 
         # 7. 睡觉
         if obj and obj.kind == "bed":
-            self.sleep_transition()
+            self.begin_sleep()
             return
 
         # 8. 传送点
@@ -984,7 +991,8 @@ class Game:
         self.notif_t = max(0.0, self.notif_t - dt)
 
         if self.fade_dir:
-            self.fade_alpha += self.fade_dir * dt * 2.4
+            # 约 1.1 秒完成一次淡入淡出
+            self.fade_alpha += self.fade_dir * dt * 230
             if self.fade_alpha >= 255 and self.fade_dir > 0:
                 self.fade_alpha = 255
                 self.fade_dir = 0
@@ -1004,7 +1012,7 @@ class Game:
         elif self.scene == Scene.DIALOG:
             self.social.update(dt)
         elif self.scene == Scene.SLEEP:
-            pass
+            self.sleep_phase += dt
         elif self.scene == Scene.INVENTORY:
             pass
         elif self.scene == Scene.SHOP:
@@ -1177,14 +1185,22 @@ class Game:
         suffix = "night" if night else "day"
         self.audio.play_music(f"{c.season}_{suffix}")
 
-    def sleep_transition(self) -> None:
-        """过夜结算。"""
+    def begin_sleep(self) -> None:
+        """开始睡觉：先淡出画面，进入过场，再做结算。"""
+        self.scene = Scene.SLEEP
+        self.sleep_phase = 0.0
+        self.fade_alpha = 0
+        self.fade_dir = 1
+        self.fade_cb = self._do_sleep
+        self.audio.play("step")
+
+    def _do_sleep(self) -> None:
+        """淡出完成后执行真正的过夜结算。"""
         report = advance_day(self.worlds, self.player, self.clock_sys, self.rng)
         self.clock_sys.next_day()
         self.clock_sys.roll_weather(self.rng)
         self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
         self.day_end_report = report
-        self.scene = Scene.DAY_END
         self.audio.play("levelup")
 
         # 节日检测
@@ -1198,6 +1214,16 @@ class Game:
 
         # 成就检查
         self.check_achievements()
+
+        self.scene = Scene.DAY_END
+        # 结算面板显示完后淡入回游戏
+        self.fade_alpha = 255
+        self.fade_dir = -1
+        self.fade_cb = None
+
+    def sleep_transition(self) -> None:
+        """过夜结算（时间耗尽时自动触发，无淡出过场）。"""
+        self._do_sleep()
 
     # ------------------------------------------------------------------
     # 渲染
@@ -1246,7 +1272,33 @@ class Game:
             self.draw_day_end(s)
 
         self.particles.draw(s, int(self.cam_x), int(self.cam_y))
+
+        # 睡眠过场文字
+        if self.scene == Scene.SLEEP:
+            self.draw_sleep_overlay(s)
+
+        # 全局淡入淡出遮罩
+        if self.fade_alpha > 0:
+            veil = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+            veil.fill((16, 14, 22, min(255, int(self.fade_alpha))))
+            s.blit(veil, (0, 0))
+
         self.blit_to_screen()
+
+    def draw_sleep_overlay(self, s: pygame.Surface) -> None:
+        """入睡过场：黑幕渐显，中央浮出「晚安」。"""
+        t = min(1.0, self.sleep_phase / 1.1)
+        # 文字在淡出中段最清晰
+        vis = max(0.0, 1.0 - abs(t - 0.55) / 0.45)
+        if vis > 0.02:
+            a = int(255 * vis)
+            draw_mixed(s, "晚安", (BASE_W // 2, BASE_H // 2 - 16), 30,
+                       (*PALETTE["paper"], a), align="center")
+            draw_mixed(s, "Good night", (BASE_W // 2, BASE_H // 2 + 20), 14,
+                       (*PALETTE["gold"], a), align="center")
+            draw_mixed(s, f"{self.clock_sys.date_text}",
+                       (BASE_W // 2, BASE_H // 2 + 48), 12,
+                       (*PALETTE["paper_dim"], a), align="center")
 
     def render_world(self, s: pygame.Surface) -> None:
         # 天空/地面
@@ -2005,6 +2057,11 @@ class Game:
                    (r.centerx, r.bottom - 28), 12, PALETTE["ink_soft"],
                    PALETTE["gold"], align="center")
 
+        # 节日信息
+        if self.festival:
+            draw_mixed(s, f"今日：{self.festival.name_cn} · {self.festival.name_en}",
+                       (r.centerx, r.y + 96), 12, PALETTE["gold"], align="center")
+
     def _screen_to_logic(self, pos: Tuple[int, int]) -> Tuple[int, int]:
         """把窗口坐标换算成逻辑画布坐标（考虑等比缩放与居中）。"""
         sw, sh = self.screen.get_size()
@@ -2100,10 +2157,6 @@ class Game:
             self.handle_events()
             self.update(dt)
             self.render()
-            if self.scene == Scene.DAY_END and \
-                    pygame.key.get_pressed()[pygame.K_RETURN]:
-                self.player.money_earned_today = 0
-                self.scene = Scene.PLAY
             self.clock.tick(FPS)
         pygame.quit()
 

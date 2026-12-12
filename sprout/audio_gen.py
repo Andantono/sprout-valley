@@ -336,6 +336,20 @@ def build_sfx() -> dict:
     s["cast"] = sfx_tone(300, 0.3, 0.22, "saw", 900, "soft")
     # 战斗命中
     s["hit"] = sfx_noise_burst(0.18, 0.45, lowpass=0.8, seed=113, decay=2.2)
+
+    # --- 战斗专用 ---
+    # 敌人蓄力：低沉上行的紧张感
+    s["windup"] = sfx_tone(150, 0.42, 0.26, "saw", 340, "soft")
+    # 敌人突进：短促的破风声
+    s["charge"] = sfx_noise_burst(0.22, 0.4, lowpass=2.2, seed=127, decay=3.4)
+    # 史莱姆死亡：下坠的咕噜声
+    s["slime_die"] = sfx_tone(420, 0.34, 0.3, "square", 90, "soft")
+    # 玩家受击：闷响
+    s["hurt"] = sfx_noise_burst(0.26, 0.5, lowpass=0.5, seed=139, decay=2.0)
+    # 剑刃挥空
+    s["swing"] = sfx_noise_burst(0.12, 0.26, lowpass=2.8, seed=149, decay=4.2)
+    # 升级 / 成就完成的提示音（比 levelup 更短促）
+    s["chime"] = sfx_chord([659.25, 987.77], 0.36, 0.18)
     return s
 
 

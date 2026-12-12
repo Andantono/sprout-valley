@@ -777,7 +777,7 @@ class Game:
         newly = self.achievements.check(self.player, self.clock_sys)
         for a in newly:
             self.notify(f"成就解锁：{a.name_cn} · {a.name_en}", 3.4)
-            self.audio.play("levelup")
+            self.audio.play("chime")
 
     # ------------------------------------------------------------------
     # 交互
@@ -1003,11 +1003,11 @@ class Game:
                 has_sword = "sword" in p.inventory
                 dmg = (14 + p.level * 3) if has_sword else (8 + p.level * 2)
                 drop = self.combat.damage_slime(s, dmg, p)
-                self.audio.play("hit")
+                self.audio.play("swing" if has_sword else "hit")
                 self.particles.burst(s.x, s.y - 8, "hit", None)
                 if drop:
                     self.notify(f"击杀了史莱姆！获得 {ITEMS[drop].name_cn}", 2.0)
-                    self.audio.play("harvest")
+                    self.audio.play("slime_die")
                 return
         # 使用工具攻击/钓鱼
         if p.use_tool() == "rod":
@@ -1185,11 +1185,19 @@ class Game:
                 self.slimes.remove(s)
                 continue
             # 史莱姆 AI（idle → windup → charge → recover）
+            prev_state = getattr(s, "ai_state", "idle")
             ev = self.combat.update_slime(s, p, self.world, dt)
+            # 状态切换音效
+            now_state = getattr(s, "ai_state", "idle")
+            if now_state != prev_state:
+                if now_state == "windup":
+                    self.audio.play("windup")
+                elif now_state == "charge":
+                    self.audio.play("charge")
             if ev == "attack":
                 ai = SLIME_AI.get(s.tier, SLIME_AI[1])
                 if self.combat.damage_player(p, ai["damage"], s.x, s.y, self.world):
-                    self.audio.play("hit")
+                    self.audio.play("hurt")
                     self.particles.burst(p.x, p.y - 8, "hit", None)
                     self.notify(f"被史莱姆撞到了！-{ai['damage']}", 1.4)
                     if p.hp <= 0:

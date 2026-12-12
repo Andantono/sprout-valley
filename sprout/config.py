@@ -34,7 +34,19 @@ for _d in (ASSET_DIR, SPRITE_DIR, AUDIO_DIR, FONT_DIR, SAVE_DIR):
 # --------------------------------------------------------------------------
 # 显示参数
 # --------------------------------------------------------------------------
-BASE_W, BASE_H = 960, 540          # 逻辑分辨率（内部渲染尺寸）
+BASE_W, BASE_H = 960, 540          # 逻辑分辨率（默认 16:9 基准）
+
+# 运行时分辨率：由 Game 在启动时按桌面大小设定，
+# 让内部画布与窗口 1:1 像素对应 —— 文字不需要任何缩放，锐利且省去一次重采样。
+VIEW_W, VIEW_H = BASE_W, BASE_H
+
+
+def set_resolution(w: int, h: int) -> None:
+    """设定运行时逻辑分辨率（保持最小 640x360）。"""
+    global BASE_W, BASE_H, VIEW_W, VIEW_H
+    BASE_W = max(640, int(w))
+    BASE_H = max(360, int(h))
+    VIEW_W, VIEW_H = BASE_W, BASE_H
 TILE = 16                          # 瓦片边长（像素）
 SCALE = 2                          # 默认放大倍率（内部 960x540 -> 1920x1080）
 FPS = 60                           # 逻辑帧率上限

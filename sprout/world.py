@@ -116,6 +116,10 @@ class World:
         ]
         self.objects: List[Object] = []
         self.plots: Dict[Tuple[int, int], FarmPlot] = {}
+        # 地面预渲染缓存（按季节）+ 农田 overlay
+        self._ground_cache: Dict[str, pygame.Surface] = {}
+        self._farmland_cache = None
+        self._farmland_origin = (0, 0)
         self.spawn: Tuple[int, int] = (md.w // 2, md.h // 2)
         self.warp: Dict[Tuple[int, int], str] = {}     # 传送点 -> 目标地图
         self.interiors: Dict[str, "World"] = {}        # 室内地图
@@ -135,7 +139,15 @@ class World:
 
     def set_tile(self, x: int, y: int, t: int) -> None:
         if self.in_bounds(x, y):
+            old = self.tiles[y][x]
             self.tiles[y][x] = t
+            # 农田状态变化时让 overlay 缓存失效
+            if old != t and (old in (int(Tile.FARMLAND), int(Tile.FARMLAND_WET))
+                             or t in (int(Tile.FARMLAND), int(Tile.FARMLAND_WET))):
+                self._farmland_cache = None
+                # 地面大图里农田位是按草地画的，也要重建
+                for key in list(self._ground_cache):
+                    self._ground_cache.pop(key, None)
 
     def walkable(self, x: int, y: int) -> bool:
         t = self.tile(x, y)
@@ -165,54 +177,117 @@ class World:
             self.objects.remove(obj)
 
     # ---- 绘制 ----
+    def _tile_img(self, t: int, tx: int, ty: int, tiles: Dict[str, List],
+                  season: str) -> pygame.Surface:
+        """取某个格子的瓦片图。"""
+        if t == int(Tile.GRASS):
+            variants = tiles.get(f"grass_{season}") or tiles["grass_spring"]
+            return variants[(tx * 7 + ty * 13) % len(variants)]
+        if t == int(Tile.WATER):
+            return water_tile(tx, ty)
+        if t == int(Tile.DIRT):
+            return tiles["dirt"][0]
+        if t == int(Tile.PATH):
+            return tiles["path"][0]
+        if t == int(Tile.STONE):
+            return tiles["stone"][0]
+        if t == int(Tile.SAND):
+            return tiles["sand"][0]
+        if t == int(Tile.FLOOR):
+            return tiles["floor"][0]
+        if t == int(Tile.WALL):
+            return tiles["wall"][0]
+        if t == int(Tile.CAVE):
+            return tiles["cave"][0]
+        if t == int(Tile.CAVE_WALL):
+            return tiles["cave_wall"][0]
+        return tiles["dirt"][0]
+
+    def _build_ground(self, season: str, tiles: Dict[str, List]) -> pygame.Surface:
+        """把整张地图的静态地面预渲染成一张大图。
+
+        农田格（会随耕作变化）不画进这张图，由 _build_farmland 单独渲染，
+        这样地面只需一次 blit 就能铺满屏幕。
+        """
+        big = pygame.Surface((self.w * TILE, self.h * TILE))
+        for ty in range(self.h):
+            row = self.tiles[ty]
+            for tx in range(self.w):
+                t = row[tx]
+                if t in (int(Tile.FARMLAND), int(Tile.FARMLAND_WET)):
+                    # 农田位用草地打底，耕地时再覆盖
+                    t = int(Tile.GRASS)
+                big.blit(self._tile_img(t, tx, ty, tiles, season),
+                         (tx * TILE, ty * TILE))
+        return big
+
+    def _build_farmland(self, tiles: Dict[str, List]) -> pygame.Surface:
+        """把农田格预渲染成一张透明 overlay（随耕作状态重建）。"""
+        if not self.plots:
+            return None
+        # 只覆盖有田地的区域
+        xs = [k[0] for k in self.plots]
+        ys = [k[1] for k in self.plots]
+        minx, maxx = min(xs) - 1, max(xs) + 1
+        miny, maxy = min(ys) - 1, max(ys) + 1
+        w = (maxx - minx + 1) * TILE
+        h = (maxy - miny + 1) * TILE
+        ov = pygame.Surface((w, h), pygame.SRCALPHA)
+        for (px_, py_), plot in self.plots.items():
+            if px_ < minx or px_ > maxx or py_ < miny or py_ > maxy:
+                continue
+            if not plot.tilled:
+                continue
+            key = "farmland_wet" if plot.watered else "farmland_dry"
+            ov.blit(tiles[key][0], ((px_ - minx) * TILE, (py_ - miny) * TILE))
+        self._farmland_origin = (minx, miny)
+        return ov
+
+    def invalidate_farmland(self) -> None:
+        """农田状态变化后调用，下次绘制时重建 overlay。"""
+        self._farmland_cache = None
+
     def draw_ground(self, surf: pygame.Surface, cam_x: int, cam_y: int,
                     tiles: Dict[str, List], view_w: int, view_h: int,
                     season: str, frame: int) -> None:
-        """绘制地面瓦片层。"""
-        x0 = max(0, cam_x // TILE)
-        y0 = max(0, cam_y // TILE)
-        x1 = min(self.w, (cam_x + view_w) // TILE + 1)
-        y1 = min(self.h, (cam_y + view_h) // TILE + 1)
+        """绘制地面瓦片层（整图一次 blit）。"""
+        # 静态地面：按季节缓存
+        ground = self._ground_cache.get(season)
+        if ground is None:
+            ground = self._build_ground(season, tiles)
+            self._ground_cache[season] = ground
 
-        grass_key = f"grass_{season}"
-        for ty in range(y0, y1):
-            row = self.tiles[ty]
-            for tx in range(x0, x1):
-                t = row[tx]
-                if t == Tile.GRASS:
-                    variants = tiles.get(grass_key) or tiles["grass_spring"]
-                    img = variants[(tx * 7 + ty * 13) % len(variants)]
-                elif t == Tile.WATER:
-                    # 水面按世界坐标生成（永久缓存），整片水域纹理连续
-                    img = water_tile(tx, ty)
-                elif t == Tile.DIRT:
-                    img = tiles["dirt"][0]
-                elif t == Tile.PATH:
-                    img = tiles["path"][0]
-                elif t == Tile.STONE:
-                    img = tiles["stone"][0]
-                elif t == Tile.SAND:
-                    img = tiles["sand"][0]
-                elif t == Tile.FLOOR:
-                    img = tiles["floor"][0]
-                elif t == Tile.WALL:
-                    img = tiles["wall"][0]
-                elif t == Tile.CAVE:
-                    img = tiles["cave"][0]
-                elif t == Tile.CAVE_WALL:
-                    img = tiles["cave_wall"][0]
-                elif t == Tile.FARMLAND:
-                    img = tiles["farmland_dry"][0]
-                elif t == Tile.FARMLAND_WET:
-                    img = tiles["farmland_wet"][0]
-                else:
-                    img = tiles["dirt"][0]
-                surf.blit(img, (tx * TILE - cam_x, ty * TILE - cam_y))
+        gw = self.w * TILE
+        gh = self.h * TILE
+        # 地图比屏幕小时，cam 为负值（居中），需要裁掉超出部分
+        sx = max(0, cam_x)
+        sy = max(0, cam_y)
+        sw = min(view_w - (sx - cam_x), gw - sx)
+        sh = min(view_h - (sy - cam_y), gh - sy)
+        if sw > 0 and sh > 0:
+            src = ground.subsurface((sx, sy, sw, sh))
+            surf.blit(src, (sx - cam_x, sy - cam_y))
+
+        # 农田 overlay（会随耕作变化，单独重建）
+        if self.plots:
+            if self._farmland_cache is None:
+                self._farmland_cache = self._build_farmland(tiles)
+            ov = self._farmland_cache
+            if ov is not None:
+                ox, oy = self._farmland_origin
+                # overlay 在世界坐标 (ox, oy) 处
+                dx = ox * TILE - cam_x
+                dy = oy * TILE - cam_y
+                surf.blit(ov, (dx, dy))
 
         # --- 水面反光：稀疏的移动高光，表现水的流动感 ---
         from .art import CACHE
         glint = CACHE.misc.get("glint")
         if glint:
+            x0 = max(0, cam_x // TILE)
+            y0 = max(0, cam_y // TILE)
+            x1 = min(self.w, (cam_x + view_w) // TILE + 1)
+            y1 = min(self.h, (cam_y + view_h) // TILE + 1)
             t = frame * 0.055
             for ty in range(y0, y1):
                 for tx in range(x0, x1):

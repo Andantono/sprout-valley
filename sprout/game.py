@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pygame
 
-from . import art, ui
+from . import art, config, ui
 from .config import (
     BASE_H,
     BASE_W,
@@ -208,14 +208,18 @@ class Particles:
 
     def draw(self, surf: pygame.Surface, cam_x: int, cam_y: int) -> None:
         for p in self.items:
-            a = int(255 * max(0, p["life"] / p["max"]))
+            # life 可能因浮点误差略大于 max，alpha 必须夹在 0..255
+            a = int(255 * max(0.0, min(1.0, p["life"] / p["max"])))
             if a <= 0:
                 continue
+            col = p["color"]
+            rgba = (col[0], col[1], col[2], a) if len(col) == 3 else \
+                (col[0], col[1], col[2], a)
             s = pygame.Surface((p["size"], p["size"]), pygame.SRCALPHA)
-            s.fill((*p["color"], a))
+            s.fill(rgba)
             surf.blit(s, (int(p["x"] - cam_x), int(p["y"] - cam_y)))
         for t in self.texts:
-            a = int(255 * max(0, t["life"] / t["max"]))
+            a = int(255 * max(0.0, min(1.0, t["life"] / t["max"])))
             if a <= 0:
                 continue
             draw_mixed(surf, t["text"], (int(t["x"] - cam_x), int(t["y"] - cam_y)),
@@ -266,16 +270,26 @@ class Game:
             os.environ["SDL_VIDEODRIVER"] = "dummy"
 
         # --- 自适应窗口尺寸 ---
-        # 逻辑分辨率固定 960x540。窗口按桌面分辨率创建并等比缩放铺满，
-        # 既不超屏也不浪费空间；整数倍时用最近邻保持像素锐利。
+        # 内部画布与窗口 1:1 像素对应：文字原生渲染，锐利且省去整屏重采样。
         desktop_w, desktop_h = self._desktop_size()
-        self.scale = self._pick_scale(desktop_w, desktop_h)
+        # 竖屏或极端比例时退回 16:9
+        if desktop_w / max(1, desktop_h) < 1.2:
+            desktop_h = int(desktop_w * 9 / 16)
+        config.set_resolution(desktop_w, desktop_h)
+        # 让本模块与 ui 模块引用到新的尺寸
+        game_mod = sys.modules[__name__]
+        ui_mod = sys.modules["sprout.ui"]
+        game_mod.BASE_W = config.BASE_W
+        game_mod.BASE_H = config.BASE_H
+        ui_mod.BASE_W = config.BASE_W
+        ui_mod.BASE_H = config.BASE_H
+
+        self.scale = 1
         self.fullscreen = False
-        # 窗口直接采用桌面分辨率，由 blit_to_logic 等比缩放铺满并居中
-        self.screen = pygame.display.set_mode((desktop_w, desktop_h),
+        self.screen = pygame.display.set_mode((config.BASE_W, config.BASE_H),
                                               pygame.RESIZABLE)
         pygame.display.set_caption(f"{TITLE} · {TITLE_EN}")
-        self.canvas = pygame.Surface((BASE_W, BASE_H)).convert()
+        self.canvas = pygame.Surface((config.BASE_W, config.BASE_H)).convert()
         self.clock = pygame.time.Clock()
 
         # 资源
@@ -369,6 +383,12 @@ class Game:
         self.minimap = Minimap()
         self.settings_state = SettingsState()
         self.panel_anim = ui.PanelAnim(0.18)
+        # 弹窗画面缓存（动画结束后复用，避免每帧重绘）
+        self._panel_buf = None
+        self._panel_buf_scene = ""
+        # 光照贴图缓存（暗角 / 灯光光晕）
+        self._vig_cache = None
+        self._halo_cache = None
         self.settings_return = Scene.TITLE
         self.save_slot = 0
         # 读取上次保存的偏好
@@ -504,6 +524,7 @@ class Game:
     # 事件
     # ------------------------------------------------------------------
     def handle_events(self) -> None:
+        mouse_moved = False
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 self.running = False
@@ -511,12 +532,19 @@ class Game:
                 self.on_key(ev.key)
             elif ev.type == pygame.MOUSEBUTTONDOWN:
                 self.on_click(ev.pos)
+            elif ev.type == pygame.MOUSEMOTION:
+                mouse_moved = True
             elif ev.type == pygame.VIDEORESIZE:
-                # 窗口被拖拽缩放：重新计算缩放倍率
-                self.scale = max(1, min(ev.w // BASE_W, ev.h // BASE_H) or 1)
+                # 窗口被拖拽缩放：重建画布
                 self.canvas = pygame.Surface((BASE_W, BASE_H)).convert()
+                self._panel_buf = None
+        # 鼠标移动会改变背包的悬停提示，弹窗缓存失效
+        if mouse_moved:
+            self._panel_buf = None
 
     def on_key(self, key: int) -> None:
+        # 任何按键都会改变弹窗内容（选中态 / 进度），缓存失效
+        self._panel_buf = None
         # 全局快捷键
         if key == pygame.K_F11:
             self.toggle_fullscreen()
@@ -1249,7 +1277,7 @@ class Game:
         self.weather_fx.update(dt, BASE_W, BASE_H)
 
         # --- NPC（按日程移动）---
-        if self.world.md.kind != "interior":
+        if self.world.md.kind in ("farm", "town", "wild"):
             for n in self.npcs:
                 n.anim.update(dt, n.moving, 4)
                 tgt = self.scheduler.target_tile(
@@ -1350,12 +1378,19 @@ class Game:
 
     def update_camera(self, dt: float) -> None:
         p = self.player
+        map_w = self.world.w * TILE
+        map_h = self.world.h * TILE
         tx = p.x - BASE_W // 2
         ty = p.y - BASE_H // 2
-        max_x = max(0, self.world.w * TILE - BASE_W)
-        max_y = max(0, self.world.h * TILE - BASE_H)
-        tx = max(0, min(max_x, tx))
-        ty = max(0, min(max_y, ty))
+        if map_w <= BASE_W:
+            # 地图比屏幕窄：整体居中，相机不再横向移动
+            tx = (map_w - BASE_W) // 2
+        else:
+            tx = max(0, min(map_w - BASE_W, tx))
+        if map_h <= BASE_H:
+            ty = (map_h - BASE_H) // 2
+        else:
+            ty = max(0, min(map_h - BASE_H, ty))
         # 平滑跟随
         k = min(1.0, dt * 7.0)
         self.cam_x += (tx - self.cam_x) * k
@@ -1475,12 +1510,22 @@ class Game:
 
     # ------------------------------------------------------------------
     def _render_panel(self, s: pygame.Surface) -> None:
-        """把弹窗类界面渲染到离屏画布，再以动画合成到主画面。"""
+        """把弹窗类界面渲染到离屏画布，再以动画合成到主画面。
+
+        弹窗打开期间世界静止，面板内容也只在玩家操作时变化，
+        因此动画结束后缓存画面，避免每帧重绘上百个格子与边框。
+        """
         anim = self.panel_anim
         # 暗化遮罩（随面板一起淡入）
         veil = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
         veil.fill((24, 20, 28, int(130 * anim.alpha / 255)))
         s.blit(veil, (0, 0))
+
+        # 缓存命中：动画已结束且面板内容未变
+        if (anim.t >= 1.0 and self._panel_buf is not None
+                and self._panel_buf_scene == self.scene):
+            s.blit(self._panel_buf, (0, 0))
+            return
 
         # 离屏画布
         buf = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
@@ -1501,11 +1546,14 @@ class Game:
         # 动画合成（缩放 + 上浮 + 淡入）
         if anim.t >= 1.0:
             s.blit(buf, (0, 0))
+            self._panel_buf = buf
+            self._panel_buf_scene = self.scene
             return
         scale = anim.scale
         nw = max(1, int(BASE_W * scale))
         nh = max(1, int(BASE_H * scale))
-        scaled = pygame.transform.smoothscale(buf, (nw, nh))
+        # 用最近邻缩放：文字在动画过程中也保持锐利，不被插值糊掉
+        scaled = pygame.transform.scale(buf, (nw, nh))
         scaled.set_alpha(anim.alpha)
         s.blit(scaled, ((BASE_W - nw) // 2, (BASE_H - nh) // 2 - int(anim.offset)))
 
@@ -1538,10 +1586,14 @@ class Game:
                        (*PALETTE["paper_dim"], a), align="center")
 
     def render_world(self, s: pygame.Surface) -> None:
-        # 天空/地面
+        # 天空/地面（同时覆盖地图之外的区域）
         season = self.clock_sys.season
         tint = SEASON_TINT[season]
         base = mix(PALETTE["grass"], tint, 0.12)
+        if self.world.md.kind == "mine":
+            base = PALETTE["stone_dark"]
+        elif self.world.md.kind == "interior":
+            base = (58, 52, 46)
         s.fill(base)
 
         self.world.draw_ground(s, int(self.cam_x), int(self.cam_y), CACHE.tiles,
@@ -1554,7 +1606,8 @@ class Game:
         for o in self.world.objects:
             drawables.append((o.depth, "obj", o))
         for n in self.npcs:
-            if self.world.md.kind != "interior":
+            # 村民只出现在地面场景（农场 / 小镇 / 荒野）
+            if self.world.md.kind in ("farm", "town", "wild"):
                 drawables.append((n.depth, "npc", n))
         for sl in self.slimes:
             drawables.append((sl.depth, "slime", sl))
@@ -1712,15 +1765,15 @@ class Game:
                 a = int(30 * (1 - r / 150))
                 pygame.draw.circle(glow, (255, 228, 160, a), (px_, py_ - 10), r)
             s.blit(glow, (0, 0))
-            # 火把光晕
+            # 火把光晕（预渲染贴图）
+            halo = self._halo_surface()
             for o in self.world.objects:
                 if o.kind in ("lamp", "campfire"):
                     gx = o.x * TILE + TILE // 2 - int(self.cam_x)
                     gy = o.y * TILE + TILE // 2 - int(self.cam_y)
-                    for r in range(84, 0, -6):
-                        a = int(40 * (1 - r / 84))
-                        pygame.draw.circle(glow, (255, 210, 130, a), (gx, gy), r)
-            s.blit(glow, (0, 0))
+                    if -70 < gx < BASE_W + 70 and -70 < gy < BASE_H + 70:
+                        s.blit(halo, (gx - halo.get_width() // 2,
+                                      gy - halo.get_height() // 2))
             return
 
         # 关键时间点
@@ -1747,27 +1800,49 @@ class Game:
         overlay.fill(col)
         s.blit(overlay, (0, 0))
 
-        # 夜晚暗角
+        # 夜晚暗角 —— 用预渲染的径向暗角图，避免每帧画 10 个大矩形
         if col[3] > 120:
-            vig = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-            for i in range(10):
-                a = int((i + 1) * col[3] * 0.035)
-                pygame.draw.rect(vig, (18, 16, 30, a),
-                                 pygame.Rect(i * 9, i * 6,
-                                             BASE_W - i * 18, BASE_H - i * 12))
+            vig = self._vignette_surface()
             s.blit(vig, (0, 0))
 
-        # 夜晚灯光光晕
+        # 夜晚灯光光晕 —— 每盏灯 blit 一张预渲染的光晕贴图
         if c.phase in ("night", "late_night", "dusk"):
-            glow = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+            halo = self._halo_surface()
             for o in self.world.objects:
                 if o.kind in ("lamp", "campfire"):
                     gx = o.x * TILE + TILE // 2 - int(self.cam_x)
                     gy = o.y * TILE + TILE // 2 - int(self.cam_y)
-                    for r in range(56, 0, -8):
-                        a = int(26 * (1 - r / 56))
-                        pygame.draw.circle(glow, (255, 226, 150, a), (gx, gy), r)
-            s.blit(glow, (0, 0))
+                    if -70 < gx < BASE_W + 70 and -70 < gy < BASE_H + 70:
+                        s.blit(halo, (gx - halo.get_width() // 2,
+                                      gy - halo.get_height() // 2))
+
+    def _vignette_surface(self) -> pygame.Surface:
+        """预渲染的夜间暗角（半透明，越靠边越暗）。"""
+        if self._vig_cache is not None:
+            return self._vig_cache
+        vig = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        for i in range(10):
+            a = int((i + 1) * 255 * 0.035)
+            pygame.draw.rect(vig, (18, 16, 30, a),
+                             pygame.Rect(i * 9, i * 6,
+                                         BASE_W - i * 18, BASE_H - i * 12))
+        self._vig_cache = vig
+        return vig
+
+    def _halo_surface(self) -> pygame.Surface:
+        """预渲染的灯光光晕（径向渐变）。"""
+        if self._halo_cache is not None:
+            return self._halo_cache
+        r = 56
+        size = r * 2
+        halo = pygame.Surface((size, size), pygame.SRCALPHA)
+        steps = 14
+        for i in range(steps):
+            rr = int(r * (1 - i / steps))
+            a = int(26 * (i + 1) / steps)
+            pygame.draw.circle(halo, (255, 226, 150, a), (r, r), rr)
+        self._halo_cache = halo
+        return halo
 
     def draw_dialog(self, s: pygame.Surface) -> None:
         """对话框：纸色面板 + 衬线中英混排 + 打字机效果。
@@ -2451,8 +2526,14 @@ class Game:
                        (r.centerx, r.y + 96), 12, PALETTE["gold"], align="center")
 
     def _screen_to_logic(self, pos: Tuple[int, int]) -> Tuple[int, int]:
-        """把窗口坐标换算成逻辑画布坐标（考虑等比缩放与居中）。"""
+        """把窗口坐标换算成逻辑画布坐标。
+
+        正常情况下两者 1:1，直接返回；
+        窗口被拖拽改变大小时按等比缩放换算。
+        """
         sw, sh = self.screen.get_size()
+        if (sw, sh) == (BASE_W, BASE_H):
+            return pos
         ratio = min(sw / BASE_W, sh / BASE_H)
         tw, th = max(1, int(BASE_W * ratio)), max(1, int(BASE_H * ratio))
         ox, oy = (sw - tw) // 2, (sh - th) // 2
@@ -2461,6 +2542,7 @@ class Game:
     # ------------------------------------------------------------------
     def on_click(self, pos: Tuple[int, int]) -> None:
         """处理鼠标点击。"""
+        self._panel_buf = None
         mx, my = self._screen_to_logic(pos)
 
         # 菜单项点击
@@ -2548,23 +2630,23 @@ class Game:
         self.notify(f"已装备 {item.name_cn} · Equipped {item.name_en}")
 
     def blit_to_screen(self) -> None:
+        """把内部画布贴到窗口。
+
+        内部画布与窗口同尺寸，直接 blit —— 没有任何缩放，
+        所以文字与像素都是原生的、锐利的。
+        """
         if self.headless:
             return
         sw, sh = self.screen.get_size()
-        # 等比缩放并居中，避免拉伸变形
-        ratio = min(sw / BASE_W, sh / BASE_H)
-        tw, th = max(1, int(BASE_W * ratio)), max(1, int(BASE_H * ratio))
-        if tw == BASE_W and th == BASE_H:
-            scaled = self.canvas
-        elif tw % BASE_W == 0 and th % BASE_H == 0:
-            # 整数倍：最近邻放大，保持像素锐利
-            scaled = pygame.transform.scale(self.canvas, (tw, th))
+        if (sw, sh) == self.canvas.get_size():
+            self.screen.blit(self.canvas, (0, 0))
         else:
-            # 非整数倍：线性插值，画面更平滑
-            scaled = pygame.transform.smoothscale(self.canvas, (tw, th))
-        if (sw, sh) != (tw, th):
+            # 窗口被拖拽改变大小：等比缩放并居中（最近邻，保持锐利）
+            ratio = min(sw / BASE_W, sh / BASE_H)
+            tw, th = max(1, int(BASE_W * ratio)), max(1, int(BASE_H * ratio))
+            scaled = pygame.transform.scale(self.canvas, (tw, th))
             self.screen.fill((18, 16, 24))
-        self.screen.blit(scaled, ((sw - tw) // 2, (sh - th) // 2))
+            self.screen.blit(scaled, ((sw - tw) // 2, (sh - th) // 2))
         pygame.display.flip()
 
     # ------------------------------------------------------------------

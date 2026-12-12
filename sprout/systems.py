@@ -117,24 +117,26 @@ class Clock:
 # 天气效果
 # --------------------------------------------------------------------------
 class WeatherFX:
-    """雨雪粒子系统。"""
+    """雨雪粒子系统。
+
+    雨用「无缝滚动雨幕」实现：预渲染一张首尾相接的雨纹，
+    每帧只 blit 两次即可，比逐个画 280 条线快一个数量级。
+    雪需要摆动轨迹，仍用逐粒子绘制（数量少）。
+    """
 
     def __init__(self) -> None:
         self.parts: List[Dict] = []
         self.kind = "clear"
+        self._rain_tex: Optional[pygame.Surface] = None
+        self._rain_off = 0.0
 
     def set(self, kind: str, view_w: int, view_h: int, n: int = 140) -> None:
         self.kind = kind
         self.parts = []
+        self._rain_off = 0.0
         if kind in ("rain", "storm"):
-            cnt = n * 2 if kind == "storm" else n
-            for _ in range(cnt):
-                self.parts.append({
-                    "x": random.uniform(0, view_w),
-                    "y": random.uniform(-100, view_h),
-                    "v": random.uniform(320, 520),
-                    "len": random.uniform(6, 13),
-                })
+            self._rain_tex = self._make_rain_tex(view_w, view_h,
+                                               n * 2 if kind == "storm" else n)
         elif kind == "snow":
             for _ in range(n):
                 self.parts.append({
@@ -145,39 +147,64 @@ class WeatherFX:
                     "amp": random.uniform(6, 18),
                 })
 
+    @staticmethod
+    def _make_rain_tex(w: int, h: int, count: int) -> pygame.Surface:
+        """生成一张竖直方向无缝的雨幕纹理。
+
+        每滴雨画两遍（本体 + 向下偏移一整圈），
+        这样滚动时上下接缝处雨滴能自然衔接。
+        """
+        tex = pygame.Surface((w, h), pygame.SRCALPHA)
+        for _ in range(count):
+            x = random.uniform(0, w)
+            y = random.uniform(0, h)
+            ln = random.uniform(7, 15)
+            alpha = random.randint(70, 130)
+            col = (172, 200, 220, alpha)
+            pygame.draw.line(tex, col, (x, y), (x - 3.2, y + ln), 1)
+            # 跨越底边的那一份，保证接缝连续
+            if y + ln > h:
+                pygame.draw.line(tex, col, (x, y - h), (x - 3.2, y - h + ln), 1)
+        return tex
+
     def update(self, dt: float, view_w: int, view_h: int) -> None:
         if self.kind == "clear":
             return
+        if self.kind in ("rain", "storm"):
+            # 雨幕向下滚动
+            speed = 620.0 if self.kind == "storm" else 420.0
+            self._rain_off = (self._rain_off + speed * dt) % max(1, view_h)
+            return
         for p in self.parts:
-            if self.kind in ("rain", "storm"):
-                p["y"] += p["v"] * dt
-                p["x"] -= 40 * dt
-                if p["y"] > view_h:
-                    p["y"] = random.uniform(-60, -10)
-                    p["x"] = random.uniform(0, view_w)
-            else:
-                p["phase"] += dt * 1.4
-                p["y"] += p["v"] * dt
-                p["_ox"] = math.sin(p["phase"]) * p["amp"]
-                if p["y"] > view_h:
-                    p["y"] = random.uniform(-40, -5)
-                    p["x"] = random.uniform(0, view_w)
+            p["phase"] += dt * 1.4
+            p["y"] += p["v"] * dt
+            p["_ox"] = math.sin(p["phase"]) * p["amp"]
+            if p["y"] > view_h:
+                p["y"] = random.uniform(-40, -5)
+                p["x"] = random.uniform(0, view_w)
 
     def draw(self, surf: pygame.Surface, drop: pygame.Surface,
              flake: pygame.Surface, cam_x: int, cam_y: int) -> None:
         if self.kind in ("rain", "storm"):
+            tex = self._rain_tex
+            if tex is None:
+                return
+            w, h = tex.get_size()
+            off = int(self._rain_off)
+            # 画两遍填满屏幕，中间无缝衔接
+            surf.blit(tex, (0, off - h))
+            surf.blit(tex, (0, off))
+            if off + h < surf.get_height():
+                surf.blit(tex, (0, off + h))
+            return
+        if self.kind == "snow":
             for p in self.parts:
-                x = int(p["x"] - cam_x * 0.0)
+                x = int(p["x"] + p.get("_ox", 0)) - cam_x % 1
                 y = int(p["y"])
-                if -20 < y < surf.get_height() + 20 and -20 < x < surf.get_width() + 20:
-                    pygame.draw.line(surf, (168, 196, 216), (x, y),
-                                     (x - 2, y + p["len"]), 1)
-        elif self.kind == "snow":
-            for p in self.parts:
-                x = int(p["x"] + p.get("_ox", 0) - cam_x * 0.0)
-                y = int(p["y"])
-                if -10 < y < surf.get_height() + 10 and -10 < x < surf.get_width() + 10:
+                if flake:
                     surf.blit(flake, (x, y))
+                else:
+                    pygame.draw.circle(surf, (250, 252, 255), (x, y), 1)
 
 
 # --------------------------------------------------------------------------
@@ -576,6 +603,7 @@ class Interaction:
                 return ActionResult(False, "没有种子了", "Out of seeds")
             plot.crop = base
             plot.stage = 0
+            world.invalidate_farmland()
             plot.day_stage = 0
             return ActionResult(True, f"种下了 {cd.name_cn}",
                                 f"Planted {cd.name_cn}", "plant", "dust",
@@ -660,6 +688,7 @@ def harvest_plot(player: Player, world: World, plot: FarmPlot) -> ActionResult:
     else:
         plot.crop = ""
         plot.stage = 0
+        world.invalidate_farmland()
         plot.day_stage = 0
     return ActionResult(True, f"收获了 {item.name_cn}", f"Harvested {item.name_en}",
                         "harvest", "sparkle", f"+{item.name_cn}")
@@ -730,6 +759,7 @@ def advance_day(worlds: Dict[str, World], player: Player, clock: Clock,
                     plot.tilled = False
                     if w.tile(px, py) == int(Tile.FARMLAND):
                         w.set_tile(px, py, int(Tile.GRASS))
+                    w.invalidate_farmland()
                 continue
             cd = CROPS.get(plot.crop)
             if not cd:
@@ -737,6 +767,7 @@ def advance_day(worlds: Dict[str, World], player: Player, clock: Clock,
             if plot.watered:
                 plot.day_stage += 1
                 plot.watered = False
+                w.invalidate_farmland()
                 if plot.stage < cd.stages - 1:
                     # 按当前阶段所需天数推进
                     need = cd.days[min(plot.stage, len(cd.days) - 1)]
@@ -886,6 +917,7 @@ def load_game(player: Player, clock: Clock, worlds: Dict[str, World],
                 plot.day_stage = p.get("day_stage", 0)
                 if plot.tilled:
                     w.set_tile(x, y, int(Tile.FARMLAND))
+            w.invalidate_farmland()
 
     # 恢复任务与成就
     if quests is not None and "quests" in data:

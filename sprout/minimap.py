@@ -27,6 +27,8 @@ class Minimap:
         self.show = True
         self._last_x = 0
         self._last_y = 0
+        # 地形缓存：(地图, 格尺寸, 已探索数) -> Surface
+        self._terrain_cache: Dict[Tuple[str, int, int], pygame.Surface] = {}
 
     def mark_explored(self, key: str, x: int, y: int) -> None:
         self.explored.setdefault(key, set()).add((x, y))
@@ -77,45 +79,12 @@ class Minimap:
         draw_mixed(surf, f"{int(ratio * 100)}%", (x + w - pad, y + 6), 10,
                    (150, 120, 70), align="right")
 
-        # 地块
+        # 地块 + 建筑（静态，缓存后每帧只 blit 一次）
         ox = x + pad
         oy = y + 20
         seen = self.explored.get(world_key, set())
-        for ty in range(world.h):
-            for tx in range(world.w):
-                t = world.tile(tx, ty)
-                if t == int(Tile.WATER):
-                    c = (108, 142, 168)
-                elif t in (int(Tile.CAVE), int(Tile.CAVE_WALL)):
-                    c = (86, 82, 100)
-                elif t == int(Tile.FLOOR):
-                    c = (196, 176, 150)
-                elif t == int(Tile.PATH):
-                    c = (196, 176, 148)
-                elif t in (int(Tile.FARMLAND), int(Tile.FARMLAND_WET)):
-                    c = (150, 110, 78)
-                elif t == int(Tile.STONE):
-                    c = (168, 164, 158)
-                elif t == int(Tile.WALL):
-                    c = (120, 96, 78)
-                else:
-                    c = (176, 196, 168)
-                # 未探索区域压暗
-                if (tx, ty) not in seen:
-                    c = tuple(int(v * 0.42) for v in c)
-                pygame.draw.rect(surf, c, (ox + tx * cell, oy + ty * cell,
-                                           cell, cell))
-
-        # 建筑 / 重要标记
-        for o in world.objects:
-            if o.kind in ("house", "shop"):
-                pygame.draw.rect(surf, (196, 106, 88),
-                                 (ox + o.x * cell, oy + o.y * cell,
-                                  cell + 1, cell + 1))
-            elif o.kind == "bin":
-                pygame.draw.rect(surf, (226, 186, 96),
-                                 (ox + o.x * cell, oy + o.y * cell,
-                                  cell, cell))
+        cached = self._get_terrain_cache(world, world_key, seen, cell)
+        surf.blit(cached, (ox, oy))
 
         # NPC
         for n in npcs:
@@ -139,6 +108,61 @@ class Minimap:
         vh = (surf.get_height() // TILE) * cell
         pygame.draw.rect(surf, (250, 246, 236, 130),
                          (vx, vy, vw, vh), 1)
+
+    # ------------------------------------------------------------------
+    def _get_terrain_cache(self, world: World, world_key: str,
+                           seen: Set[Tuple[int, int]], cell: int) -> pygame.Surface:
+        """取小地图的地形缓存。
+
+        地形本身是静态的，只有「已探索范围」会随玩家移动增长，
+        因此用已探索格数作为版本号：数量变化时重建缓存。
+        """
+        key = (world_key, cell, len(seen))
+        cached = self._terrain_cache.get(key)
+        if cached is not None:
+            return cached
+
+        mw = world.w * cell
+        mh = world.h * cell
+        surf = pygame.Surface((mw, mh))
+        for ty in range(world.h):
+            for tx in range(world.w):
+                t = world.tile(tx, ty)
+                if t == int(Tile.WATER):
+                    c = (108, 142, 168)
+                elif t in (int(Tile.CAVE), int(Tile.CAVE_WALL)):
+                    c = (86, 82, 100)
+                elif t == int(Tile.FLOOR):
+                    c = (196, 176, 150)
+                elif t == int(Tile.PATH):
+                    c = (196, 176, 148)
+                elif t in (int(Tile.FARMLAND), int(Tile.FARMLAND_WET)):
+                    c = (150, 110, 78)
+                elif t == int(Tile.STONE):
+                    c = (168, 164, 158)
+                elif t == int(Tile.WALL):
+                    c = (120, 96, 78)
+                else:
+                    c = (176, 196, 168)
+                # 未探索区域压暗
+                if (tx, ty) not in seen:
+                    c = tuple(int(v * 0.42) for v in c)
+                surf.fill(c, (tx * cell, ty * cell, cell, cell))
+
+        # 建筑 / 重要标记
+        for o in world.objects:
+            if o.kind in ("house", "shop"):
+                surf.fill((196, 106, 88), (o.x * cell, o.y * cell,
+                                          cell + 1, cell + 1))
+            elif o.kind == "bin":
+                surf.fill((226, 186, 96), (o.x * cell, o.y * cell,
+                                           cell, cell))
+
+        # 只保留最近几个版本，避免内存增长
+        if len(self._terrain_cache) > 4:
+            self._terrain_cache.pop(next(iter(self._terrain_cache)))
+        self._terrain_cache[key] = surf
+        return surf
 
     # ------------------------------------------------------------------
     def hit_test(self, world: World, mouse: Tuple[int, int]) -> Optional[Tuple[int, int]]:

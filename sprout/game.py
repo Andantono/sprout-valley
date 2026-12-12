@@ -2238,8 +2238,16 @@ class Game:
                    (r.centerx, r.bottom - 28), 12, PALETTE["ink_soft"],
                    PALETTE["gold"], align="center")
 
-        # 节日信息
-        if self.festival:
+        # 季节事件 / 节日信息
+        ev_cn = self.day_end_report.get("event_cn")
+        if ev_cn:
+            draw_mixed(s, f"今日 · {ev_cn}", (r.centerx, r.y + 96), 12,
+                       PALETTE["ink_soft"], PALETTE["gold"], align="center")
+            ev_en = self.day_end_report.get("event_en")
+            if ev_en:
+                draw_mixed(s, ev_en, (r.centerx, r.y + 114), 10,
+                           PALETTE["paper_dim"], PALETTE["gold"], align="center")
+        elif self.festival:
             draw_mixed(s, f"今日：{self.festival.name_cn} · {self.festival.name_en}",
                        (r.centerx, r.y + 96), 12, PALETTE["gold"], align="center")
 

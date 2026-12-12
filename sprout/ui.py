@@ -281,8 +281,19 @@ class HUD:
               accent=PALETTE["gold"])
         draw_mixed(surf, clock.date_text, (p.x + 14, p.y + 10), 15,
                    PALETTE["ink"])
-        draw_mixed(surf, clock.date_en, (p.x + 14, p.y + 30), 11,
+        draw_mixed(surf, clock.date_en, (p.x + 40, p.y + 30), 11,
                    PALETTE["ink_soft"], PALETTE["gold"])
+        # 季节徽记（圆形色章 + 汉字）——放在日期行左侧
+        season_cn = {"spring": "春", "summer": "夏",
+                     "autumn": "秋", "winter": "冬"}.get(clock.season, "")
+        season_col = {"spring": (150, 186, 130), "summer": (222, 176, 96),
+                      "autumn": (206, 132, 84), "winter": (150, 168, 200)}.get(
+                          clock.season, PALETTE["gold"])
+        badge = pygame.Rect(p.x + 12, p.y + 30, 20, 20)
+        pygame.draw.circle(surf, season_col, badge.center, 10)
+        pygame.draw.circle(surf, PALETTE["ink"], badge.center, 10, 1)
+        draw_mixed(surf, season_cn, (badge.centerx, badge.y + 3), 12,
+                   (252, 250, 246), align="center")
         draw_mixed(surf, clock.clock_text, (p.right - 14, p.y + 8), 22,
                    PALETTE["ink"], align="right")
         # 天气

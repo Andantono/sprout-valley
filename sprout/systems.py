@@ -34,6 +34,8 @@ from .config import (
     day_phase,
 )
 from .entities import Player
+from .seasons import (season_fish_pool, season_forage_pool,
+                      weighted_pick)
 from .world import FarmPlot, Object, Tile, World
 
 
@@ -250,7 +252,7 @@ class Fishing:
 
             if s.catch >= 1.0:
                 s.phase = "success"
-                key = self._pick_fish()
+                key = self._pick_fish(player.clock_season)
                 s.catch = key
                 return f"caught:{key}"
             if s.catch <= 0.0 and s.t > 14:
@@ -275,13 +277,9 @@ class Fishing:
             s.t = 0.0
             s.difficulty = random.uniform(0.8, 1.8)
 
-    def _pick_fish(self) -> str:
-        pool = ["anchovy", "bream", "carp", "catfish", "rainbow_trout"]
-        if random.random() < 0.12:
-            pool.append("sturgeon")
-        if random.random() < 0.04:
-            pool.append("legend")
-        return random.choice(pool)
+    def _pick_fish(self, season: str = "spring") -> str:
+        """按季节抽取鱼种。"""
+        return weighted_pick(season_fish_pool(season))
 
     def end(self) -> None:
         self.state = FishingState()
@@ -673,10 +671,7 @@ def forage_object(player: Player, world: World, obj: Object) -> ActionResult:
         player.spend_energy(1)
         if obj.data.get("berry"):
             obj.data["berry"] = False
-            season = "summer"
-            pool = ["spice_berry", "blackberry", "grape", "sweet_pea",
-                    "common_mushroom", "hazelnut", "leek"]
-            got = random.choice(pool)
+            got = weighted_pick(season_forage_pool(player.clock_season))
             player.add_item(got, 1)
             player.gain_exp(6)
             player.stats["harvest"] += 1
@@ -688,8 +683,7 @@ def forage_object(player: Player, world: World, obj: Object) -> ActionResult:
     if obj.kind == "weed":
         player.spend_energy(1)
         world.remove(obj)
-        pool = ["wild_horseyhair", "dandelion", "daffodil", "chicory"]
-        got = random.choice(pool)
+        got = weighted_pick(season_forage_pool(player.clock_season))
         player.add_item(got, 1)
         player.gain_exp(4)
         return ActionResult(True, f"采集了 {ITEMS[got].name_cn}",
@@ -757,12 +751,21 @@ def advance_day(worlds: Dict[str, World], player: Player, clock: Clock,
                         plot.day_stage = 0
                         plot.stage = cd.stages - 1
 
-    # 井水恢复
-    player.energy = player.max_energy
-    player.energy_today = player.max_energy
+    # 井水恢复（受季节影响：冬天休息得更充分，夏天容易累）
+    from .seasons import season_stamina_factor
+    factor = season_stamina_factor(clock.season)
+    player.energy = int(player.max_energy * min(1.0, factor))
+    player.energy_today = player.energy
     player.hp = player.max_hp
     player.gifts_today.clear()
     player.stats["days"] += 1
+
+    # 每日季节事件
+    from .seasons import random_season_event
+    ev = random_season_event(clock.season)
+    if ev:
+        report["event_cn"] = ev[0]
+        report["event_en"] = ev[1]
 
     return report
 

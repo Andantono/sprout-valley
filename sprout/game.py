@@ -67,6 +67,8 @@ from .quests import (
 )
 from .schedule import Crafting, RECIPES, Scheduler
 from .codex import Collection
+from .settings import CONTROLS, SETTINGS, SettingsState
+from .prefs import load_config, save_config
 from .ui import (
     ContainerUI,
     HUD,
@@ -246,6 +248,7 @@ class Scene:
     QUESTS = "quests"
     CRAFT = "craft"
     CODEX = "codex"
+    SETTINGS = "settings"
 
 
 class Game:
@@ -274,7 +277,6 @@ class Game:
         self.audio = Audio()
         if not headless:
             self.audio.init()
-
         # 字体
         ui.FONTS.cn(16)
 
@@ -327,6 +329,7 @@ class Game:
         self.pause_menu = Menu([
             ("继续游戏", "Resume", "resume"),
             ("保存进度", "Save", "save"),
+            ("设置", "Settings", "settings"),
             ("返回标题", "Title Screen", "title"),
             ("退出游戏", "Quit Game", "quit"),
         ])
@@ -351,6 +354,21 @@ class Game:
         self.craft_station = ""
         self.collection = Collection()
         self.codex_page = 0
+        self.settings_state = SettingsState()
+        self.settings_return = Scene.TITLE
+        self.save_slot = 0
+        # 读取上次保存的偏好
+        _cfg = load_config()
+        for _k, _v in _cfg.items():
+            if _k in self.settings_state.values:
+                self.settings_state.values[_k] = _v
+        self.save_slot = int(self.settings_state.values.get("slot", 0))
+        self.settings_state.values["scale"] = self.scale
+        # 把持久化的音量应用到音频系统
+        self.audio.music_volume = float(self.settings_state.values.get("music", 0.55))
+        self.audio.sfx_volume = float(self.settings_state.values.get("sfx", 0.6))
+        for snd in self.audio.sounds.values():
+            snd.set_volume(self.audio.sfx_volume)
         self.summon_slimes()
 
     # ------------------------------------------------------------------
@@ -534,6 +552,26 @@ class Game:
                 self.codex_page = min(len(CODEX_PAGES) - 1, self.codex_page + 1)
             return
 
+        if self.scene == Scene.SETTINGS:
+            if key == pygame.K_ESCAPE:
+                self.settings_state.show_controls = False
+                self.scene = self.settings_return
+            elif key in (pygame.K_UP, pygame.K_w):
+                self.settings_state.move(-1)
+            elif key in (pygame.K_DOWN, pygame.K_s):
+                self.settings_state.move(1)
+            elif key in (pygame.K_LEFT, pygame.K_a):
+                self.apply_setting(-1)
+            elif key in (pygame.K_RIGHT, pygame.K_d):
+                self.apply_setting(1)
+            elif key in (pygame.K_RETURN, pygame.K_SPACE):
+                cur = self.settings_state.current()
+                if cur.kind == "action":
+                    self.settings_state.show_controls = True
+                else:
+                    self.apply_setting(1)
+            return
+
         if self.scene == Scene.INVENTORY:
             if key in (pygame.K_ESCAPE, pygame.K_i, pygame.K_TAB):
                 self.scene = Scene.PLAY
@@ -595,9 +633,11 @@ class Game:
         if action == "new":
             self.start_new_game()
         elif action == "continue":
-            if load_game(self.player, self.clock_sys, self.worlds,
-                           quests=self.quests, achievements=self.achievements,
-                           collection=self.collection):
+            slot = self.save_slot
+            if has_save(slot) and load_game(
+                    self.player, self.clock_sys, self.worlds, slot=slot,
+                    quests=self.quests, achievements=self.achievements,
+                    collection=self.collection):
                 self.world_key = "farm"
                 self.world = self.worlds["farm"]
                 wx, wy = self.world.spawn
@@ -605,18 +645,24 @@ class Game:
                 self.player.y = wy * TILE + 8
                 self.scene = Scene.PLAY
                 self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
-                self.notify("欢迎回来")
+                self.notify(f"欢迎回来 · Welcome back（槽位 {slot + 1}）", 3.0)
             else:
-                self.notify("没有找到存档")
+                self.notify(f"槽位 {slot + 1} 没有存档 · Empty slot {slot + 1}",
+                            2.6)
         elif action == "settings":
-            self.scene = Scene.PAUSED
-            self.pause_menu.index = 0
+            self.settings_return = Scene.TITLE
+            self.settings_state.index = 0
+            self.scene = Scene.SETTINGS
         elif action == "quit":
             self.running = False
         elif action == "resume":
             self.scene = Scene.PLAY
+        elif action == "settings" and self.scene == Scene.PAUSED:
+            self.settings_return = Scene.PAUSED
+            self.settings_state.index = 0
+            self.scene = Scene.SETTINGS
         elif action == "save":
-            save_game(self.player, self.clock_sys, self.worlds,
+            save_game(self.player, self.clock_sys, self.worlds, slot=self.save_slot,
                           quests=self.quests, achievements=self.achievements,
                           collection=self.collection)
             self.notify("已保存 · Saved")
@@ -1164,6 +1210,13 @@ class Game:
             hint = "↑↓ 选择   Enter 确认 · Navigate & Confirm"
             draw_mixed(s, hint, (BASE_W // 2, BASE_H - 34), 12,
                        PALETTE["ink_soft"], PALETTE["gold"], align="center")
+            # 存档槽位提示
+            slot = self.save_slot
+            exists = has_save(slot)
+            info = (f"存档槽位 {slot + 1} · "
+                    f"{'已有存档' if exists else '空槽位'}")
+            draw_mixed(s, info, (BASE_W // 2, BASE_H - 54), 11,
+                       PALETTE["ink_soft"], PALETTE["gold"], align="center")
             self.blit_to_screen()
             return
 
@@ -1187,6 +1240,8 @@ class Game:
             self.draw_craft(s)
         elif self.scene == Scene.CODEX:
             self.draw_codex(s)
+        elif self.scene == Scene.SETTINGS:
+            self.draw_settings(s)
         elif self.scene == Scene.DAY_END:
             self.draw_day_end(s)
 
@@ -1538,7 +1593,7 @@ class Game:
         overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
         overlay.fill((24, 20, 28, 150))
         s.blit(overlay, (0, 0))
-        r = pygame.Rect(BASE_W // 2 - 170, BASE_H // 2 - 150, 340, 300)
+        r = pygame.Rect(BASE_W // 2 - 170, BASE_H // 2 - 168, 340, 336)
         panel(s, r, PALETTE["paper"], 246, PALETTE["ink"], 200,
               accent=PALETTE["gold"])
         draw_mixed(s, "暂停", (r.centerx, r.y + 22), 22, PALETTE["ink"],
@@ -1546,7 +1601,7 @@ class Game:
         draw_mixed(s, "PAUSED", (r.centerx, r.y + 52), 12,
                    PALETTE["ink_soft"], PALETTE["gold"], align="center")
         divider(s, r.x + 30, r.y + 76, r.right - 30)
-        self.pause_menu.rect = pygame.Rect(r.x + 30, r.y + 92, r.w - 60, 176)
+        self.pause_menu.rect = pygame.Rect(r.x + 30, r.y + 90, r.w - 60, 220)
         self.pause_menu.draw(s, 0)
         draw_mixed(s, "ESC 返回游戏 · ESC to resume",
                    (r.centerx, r.bottom - 26), 11, PALETTE["ink_soft"],
@@ -1636,6 +1691,118 @@ class Game:
 
         draw_mixed(s, "←→ 切换分类　C / ESC 关闭",
                    (r.centerx, r.bottom - 26), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
+
+    def apply_setting(self, delta: int) -> None:
+        """调整当前设置项并应用副作用。"""
+        st = self.settings_state
+        changed = st.adjust(delta, self.audio)
+        if changed == "scale":
+            new_scale = int(st.get("scale"))
+            if new_scale != self.scale:
+                self.scale = new_scale
+                self.fullscreen = False
+                dw, dh = self._desktop_size()
+                self.screen = pygame.display.set_mode((dw, dh), pygame.RESIZABLE)
+        elif changed == "fullscreen":
+            want = bool(st.get("fullscreen"))
+            if want != self.fullscreen:
+                self.fullscreen = want
+                dw, dh = self._desktop_size()
+                flags = pygame.FULLSCREEN if want else pygame.RESIZABLE
+                self.screen = pygame.display.set_mode((dw, dh), flags)
+        elif changed == "slot":
+            self.save_slot = int(st.get("slot"))
+        elif changed == "controls":
+            st.show_controls = True
+        # 持久化偏好（滑块等无副作用的调整也要保存）
+        save_config(dict(st.values))
+
+    def draw_settings(self, s: pygame.Surface) -> None:
+        """设置面板。"""
+        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        overlay.fill((24, 20, 28, 150))
+        s.blit(overlay, (0, 0))
+
+        w, h = 560, 400
+        r = pygame.Rect(BASE_W // 2 - w // 2, BASE_H // 2 - h // 2, w, h)
+        panel(s, r, PALETTE["paper"], 248, PALETTE["ink"], 210,
+              accent=PALETTE["gold"])
+
+        y = rule_title(s, r.x + 28, r.y + 20, "设置", "Settings", 20)
+        divider(s, r.x + 28, y, r.right - 28)
+
+        st = self.settings_state
+        row_y = y + 16
+        for i, setting in enumerate(SETTINGS):
+            sel = (i == st.index)
+            row = pygame.Rect(r.x + 28, row_y, w - 56, 34)
+            if sel:
+                panel(s, row, PALETTE["paper_warm"], 240, PALETTE["ink"], 170,
+                      radius=2, shadow=False)
+                pygame.draw.rect(s, PALETTE["gold"], row, 1, border_radius=2)
+                pygame.draw.rect(s, PALETTE["gold"], (row.x + 6, row.y + 10, 3, 14))
+            draw_mixed(s, setting.name_cn, (row.x + 16, row.y + 4), 14,
+                       PALETTE["ink"] if sel else PALETTE["ink_soft"])
+            nw = measure_mixed(setting.name_cn, 14)[0]
+            draw_mixed(s, setting.name_en.upper(), (row.x + 22 + nw, row.y + 8),
+                       10, PALETTE["ink_soft"], PALETTE["gold"])
+
+            # 数值显示
+            if setting.kind == "slider":
+                bw = 120
+                bx = row.right - bw - 60
+                pygame.draw.rect(s, PALETTE["paper_dim"],
+                                 (bx, row.y + 15, bw, 6))
+                pygame.draw.rect(s, PALETTE["gold"],
+                                 (bx, row.y + 15, int(bw * float(st.get(setting.key))), 6))
+                pygame.draw.rect(s, PALETTE["ink"], (bx, row.y + 15, bw, 6), 1)
+                draw_mixed(s, st.display(setting.key), (row.right - 12, row.y + 9),
+                           13, PALETTE["ink"], align="right")
+            elif setting.kind == "choice":
+                draw_mixed(s, st.display(setting.key), (row.right - 12, row.y + 9),
+                           13, PALETTE["ink"], align="right")
+                if sel:
+                    draw_mixed(s, "←", (row.right - 92, row.y + 10), 12,
+                               PALETTE["ink_soft"], PALETTE["gold"])
+                    draw_mixed(s, "→", (row.right - 74, row.y + 10), 12,
+                               PALETTE["ink_soft"], PALETTE["gold"])
+            else:
+                draw_mixed(s, "查看", (row.right - 12, row.y + 9), 13,
+                           PALETTE["ink_soft"], PALETTE["gold"], align="right")
+            row_y += 40
+
+        # 提示
+        cur = st.current()
+        draw_mixed(s, cur.hint_cn, (r.x + 28, r.bottom - 52), 11,
+                   PALETTE["ink_soft"], PALETTE["gold"])
+        draw_mixed(s, "↑↓ 选择   ←→ 调整   ESC 返回 · Esc to go back",
+                   (r.centerx, r.bottom - 30), 11, PALETTE["ink_soft"],
+                   PALETTE["gold"], align="center")
+
+        # 操作说明浮层
+        if st.show_controls:
+            self.draw_controls(s)
+
+    def draw_controls(self, s: pygame.Surface) -> None:
+        """操作说明浮层。"""
+        ov = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        ov.fill((20, 18, 26, 185))
+        s.blit(ov, (0, 0))
+        w, h = 460, 380
+        r = pygame.Rect(BASE_W // 2 - w // 2, BASE_H // 2 - h // 2, w, h)
+        panel(s, r, PALETTE["paper"], 250, PALETTE["ink"], 215,
+              accent=PALETTE["gold"])
+        y = rule_title(s, r.x + 26, r.y + 18, "操作说明", "Controls", 19)
+        divider(s, r.x + 26, y, r.right - 26)
+        yy = y + 14
+        for cn, en in CONTROLS:
+            draw_mixed(s, cn, (r.x + 34, yy), 13, PALETTE["ink"])
+            draw_mixed(s, en, (r.right - 26, yy + 2), 10, PALETTE["ink_soft"],
+                       PALETTE["gold"], align="right")
+            yy += 26
+        draw_mixed(s, "ESC / Enter 关闭 · Press ESC to close",
+                   (r.centerx, r.bottom - 24), 11, PALETTE["ink_soft"],
                    PALETTE["gold"], align="center")
 
     def draw_craft(self, s: pygame.Surface) -> None:

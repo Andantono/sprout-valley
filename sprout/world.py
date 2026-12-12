@@ -37,6 +37,25 @@ WALKABLE = {
 }
 NON_WALKABLE = {Tile.WATER, Tile.WALL}
 
+# --- 水面瓦片缓存（永久，按世界坐标唯一） ---
+_WATER_CACHE: Dict[Tuple[int, int], pygame.Surface] = {}
+
+
+def water_tile(tx: int, ty: int) -> pygame.Surface:
+    """按世界坐标取水面瓦片。
+
+    每块水格的纹理由世界坐标唯一决定，生成一次后永久复用，
+    因此运行时没有任何逐帧开销；同时整片水域连成一体，
+    不会出现重复花纹或瓦片接缝。
+    """
+    key = (tx, ty)
+    img = _WATER_CACHE.get(key)
+    if img is None:
+        from .art import water_surface_at
+        img = water_surface_at(tx, ty)
+        _WATER_CACHE[key] = img
+    return img
+
 
 @dataclass
 class Object:
@@ -162,9 +181,8 @@ class World:
                     variants = tiles.get(grass_key) or tiles["grass_spring"]
                     img = variants[(tx * 7 + ty * 13) % len(variants)]
                 elif t == Tile.WATER:
-                    variants = tiles["water"]
-                    # 所有水格共用同一相位，避免出现棋盘格接缝
-                    img = variants[(int(frame / 8)) % len(variants)]
+                    # 水面按世界坐标生成（永久缓存），整片水域纹理连续
+                    img = water_tile(tx, ty)
                 elif t == Tile.DIRT:
                     img = tiles["dirt"][0]
                 elif t == Tile.PATH:
@@ -184,6 +202,31 @@ class World:
                 else:
                     img = tiles["dirt"][0]
                 surf.blit(img, (tx * TILE - cam_x, ty * TILE - cam_y))
+
+        # --- 水面反光：稀疏的移动高光，表现水的流动感 ---
+        from .art import CACHE
+        glint = CACHE.misc.get("glint")
+        if glint:
+            t = frame * 0.055
+            for ty in range(y0, y1):
+                for tx in range(x0, x1):
+                    if self.tile(tx, ty) != int(Tile.WATER):
+                        continue
+                    # 稀疏分布：约 1/9 的水格有高光
+                    h = (tx * 7 + ty * 13) % 9
+                    if h:
+                        continue
+                    # 每个高光有自己的相位，缓慢明灭并轻微漂移
+                    phase = (tx * 0.7 + ty * 1.3 + t) % (math.pi * 2)
+                    alpha = (math.sin(phase) * 0.5 + 0.5) ** 3
+                    if alpha < 0.12:
+                        continue
+                    gx = tx * TILE - cam_x + 4 + int(math.sin(t * 1.7 + tx) * 2)
+                    gy = ty * TILE - cam_y + 4 + int(math.cos(t * 1.3 + ty) * 2)
+                    prev = glint.get_alpha()
+                    glint.set_alpha(int(30 + alpha * 170))
+                    surf.blit(glint, (gx - 3, gy - 3))
+                    glint.set_alpha(prev)
 
     def draw_plots(self, surf: pygame.Surface, cam_x: int, cam_y: int,
                    crop_art: Dict[str, List], view_w: int, view_h: int) -> None:
@@ -229,12 +272,18 @@ def gen_farm(seed: int = 1) -> World:
     # 小路向下分支
     _rect_fill(w, 28, 25, 31, w.h, Tile.PATH)
 
-    # 湖泊（右上方）
+    # 湖泊（右上方）——用噪声扰动岸线，避免生硬的正圆
+    rng_lake = random.Random(4242)
+    wobble = [[rng_lake.uniform(-0.22, 0.22) for _ in range(20)]
+              for _ in range(16)]
     for y in range(4, 16):
         for x in range(40, 55):
             dx = (x - 47) / 7.0
             dy = (y - 10) / 6.0
-            if dx * dx + dy * dy < 1.0:
+            d = math.hypot(dx, dy)
+            # 用噪声扰动半径，得到自然的不规则岸线
+            jitter = wobble[y - 4][x - 40]
+            if d + jitter < 1.0:
                 w.set_tile(x, y, int(Tile.WATER))
     # 湖边沙地
     for y in range(3, 18):

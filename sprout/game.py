@@ -255,7 +255,16 @@ class Game:
         flags = 0
         if headless:
             os.environ["SDL_VIDEODRIVER"] = "dummy"
-        self.screen = pygame.display.set_mode((BASE_W * SCALE, BASE_H * SCALE), flags)
+
+        # --- 自适应窗口尺寸 ---
+        # 逻辑分辨率固定 960x540。窗口按桌面分辨率创建并等比缩放铺满，
+        # 既不超屏也不浪费空间；整数倍时用最近邻保持像素锐利。
+        desktop_w, desktop_h = self._desktop_size()
+        self.scale = self._pick_scale(desktop_w, desktop_h)
+        self.fullscreen = False
+        # 窗口直接采用桌面分辨率，由 blit_to_logic 等比缩放铺满并居中
+        self.screen = pygame.display.set_mode((desktop_w, desktop_h),
+                                              pygame.RESIZABLE)
         pygame.display.set_caption(f"{TITLE} · {TITLE_EN}")
         self.canvas = pygame.Surface((BASE_W, BASE_H)).convert()
         self.clock = pygame.time.Clock()
@@ -347,6 +356,42 @@ class Game:
     # ------------------------------------------------------------------
     # 初始化
     # ------------------------------------------------------------------
+    @staticmethod
+    def _desktop_size() -> Tuple[int, int]:
+        """获取桌面分辨率（多显示器时取最大的一块）。"""
+        try:
+            sizes = pygame.display.get_desktop_sizes()
+            if sizes:
+                return max(sizes, key=lambda s: s[0] * s[1])
+        except Exception:
+            pass
+        try:
+            info = pygame.display.Info()
+            if info.current_w and info.current_h:
+                return info.current_w, info.current_h
+        except Exception:
+            pass
+        return 1920, 1080
+
+    @staticmethod
+    def _pick_scale(desktop_w: int, desktop_h: int) -> int:
+        """选择整数缩放倍率：优先填满屏幕但不超过桌面分辨率。"""
+        best = 1
+        for s in (1, 2, 3, 4):
+            if BASE_W * s <= desktop_w and BASE_H * s <= desktop_h:
+                best = s
+        return best
+
+    def toggle_fullscreen(self) -> None:
+        """在窗口与全屏之间切换。"""
+        self.fullscreen = not self.fullscreen
+        dw, dh = self._desktop_size()
+        if self.fullscreen:
+            self.screen = pygame.display.set_mode((dw, dh), pygame.FULLSCREEN)
+        else:
+            self.screen = pygame.display.set_mode((dw, dh), pygame.RESIZABLE)
+        self.audio.play("click")
+
     def _build_char_frames(self) -> None:
         for p in [self.player] + self.npcs:
             frames = {}
@@ -424,8 +469,17 @@ class Game:
                 self.on_key(ev.key)
             elif ev.type == pygame.MOUSEBUTTONDOWN:
                 self.on_click(ev.pos)
+            elif ev.type == pygame.VIDEORESIZE:
+                # 窗口被拖拽缩放：重新计算缩放倍率
+                self.scale = max(1, min(ev.w // BASE_W, ev.h // BASE_H) or 1)
+                self.canvas = pygame.Surface((BASE_W, BASE_H)).convert()
 
     def on_key(self, key: int) -> None:
+        # 全局快捷键
+        if key == pygame.K_F11:
+            self.toggle_fullscreen()
+            return
+
         if self.scene == Scene.TITLE:
             if key in (pygame.K_UP, pygame.K_w):
                 self.menu.move(-1)
@@ -1406,9 +1460,7 @@ class Game:
                    PALETTE["gold"], align="center")
 
         # 悬停提示
-        mx, my = pygame.mouse.get_pos()
-        mx = mx // SCALE
-        my = my // SCALE
+        mx, my = self._screen_to_logic(pygame.mouse.get_pos())
         hover_key = None
         for i, k in enumerate(slots):
             cr = self.container.cell_rect(grid.x, grid.y, i)
@@ -1786,10 +1838,18 @@ class Game:
                    (r.centerx, r.bottom - 28), 12, PALETTE["ink_soft"],
                    PALETTE["gold"], align="center")
 
+    def _screen_to_logic(self, pos: Tuple[int, int]) -> Tuple[int, int]:
+        """把窗口坐标换算成逻辑画布坐标（考虑等比缩放与居中）。"""
+        sw, sh = self.screen.get_size()
+        ratio = min(sw / BASE_W, sh / BASE_H)
+        tw, th = max(1, int(BASE_W * ratio)), max(1, int(BASE_H * ratio))
+        ox, oy = (sw - tw) // 2, (sh - th) // 2
+        return int((pos[0] - ox) / ratio), int((pos[1] - oy) / ratio)
+
     # ------------------------------------------------------------------
     def on_click(self, pos: Tuple[int, int]) -> None:
         """处理鼠标点击。"""
-        mx, my = pos[0] // SCALE, pos[1] // SCALE
+        mx, my = self._screen_to_logic(pos)
 
         if self.scene == Scene.INVENTORY:
             # 找到被点击的格子
@@ -1846,8 +1906,21 @@ class Game:
     def blit_to_screen(self) -> None:
         if self.headless:
             return
-        scaled = pygame.transform.scale(self.canvas, self.screen.get_size())
-        self.screen.blit(scaled, (0, 0))
+        sw, sh = self.screen.get_size()
+        # 等比缩放并居中，避免拉伸变形
+        ratio = min(sw / BASE_W, sh / BASE_H)
+        tw, th = max(1, int(BASE_W * ratio)), max(1, int(BASE_H * ratio))
+        if tw == BASE_W and th == BASE_H:
+            scaled = self.canvas
+        elif tw % BASE_W == 0 and th % BASE_H == 0:
+            # 整数倍：最近邻放大，保持像素锐利
+            scaled = pygame.transform.scale(self.canvas, (tw, th))
+        else:
+            # 非整数倍：线性插值，画面更平滑
+            scaled = pygame.transform.smoothscale(self.canvas, (tw, th))
+        if (sw, sh) != (tw, th):
+            self.screen.fill((18, 16, 24))
+        self.screen.blit(scaled, ((sw - tw) // 2, (sh - th) // 2))
         pygame.display.flip()
 
     # ------------------------------------------------------------------

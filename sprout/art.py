@@ -148,25 +148,103 @@ def tile_path() -> pygame.Surface:
     return s
 
 
-def tile_water(frame: int) -> pygame.Surface:
-    """水面。四帧动画，波纹在 16px 边界无缝拼接。"""
+def _tile_noise(seed: int, cells: int = 4) -> List[List[float]]:
+    """生成环绕值噪声网格（网格首尾相接，可无缝平铺）。"""
+    rng = random.Random(seed)
+    return [[rng.random() for _ in range(cells)] for _ in range(cells)]
+
+
+def _smooth_noise(grid: List[List[float]], x: float, y: float) -> float:
+    """双线性插值 + smoothstep。
+
+    x / y 为连续坐标（不必在 [0,1) 内）：网格按取模索引，
+    因此可以采样任意大范围而不断缝，同时保持周期连续。
+    """
+    n = len(grid)
+    fx, fy = x * n, y * n
+    x0, y0 = int(fx) % n, int(fy) % n
+    x1, y1 = (x0 + 1) % n, (y0 + 1) % n
+    tx, ty = fx - int(fx), fy - int(fy)
+    tx = tx * tx * (3 - 2 * tx)
+    ty = ty * ty * (3 - 2 * ty)
+    v00 = grid[y0][x0]
+    v10 = grid[y0][x1]
+    v01 = grid[y1][x0]
+    v11 = grid[y1][x1]
+    return (v00 * (1 - tx) * (1 - ty) + v10 * tx * (1 - ty)
+            + v01 * (1 - tx) * ty + v11 * tx * ty)
+
+
+class _ColorTable:
+    """二维颜色表（按像素索引），用于加速水面生成。"""
+
+    __slots__ = ("width", "height", "rows")
+
+    def __init__(self, width: int, height: int, rows: List[List]) -> None:
+        self.width = width
+        self.height = height
+        self.rows = rows
+
+
+# 噪声网格（固定种子，保证每次运行一致）
+_WATER_NOISE_A = _tile_noise(20260311, 48)
+_WATER_NOISE_B = _tile_noise(77123, 96)
+
+# 一个瓦片跨越多少噪声格（越小 → 纹理越大越舒缓）
+WAVE_SCALE = 0.22
+
+
+def _water_color(val: float):
+    """把噪声值映射为水色（None 表示保持底色）。"""
+    base = PALETTE["water"]
+    if val > 0.72:
+        return mix(base, PALETTE["water_pale"], 0.55)
+    if val > 0.60:
+        return mix(base, PALETTE["water_pale"], 0.28)
+    if val < 0.26:
+        return mix(base, PALETTE["water_deep"], 0.45)
+    if val < 0.38:
+        return mix(base, PALETTE["water_deep"], 0.22)
+    return None
+
+
+def water_surface_at(tx: int, ty: int) -> pygame.Surface:
+    """按世界坐标生成水瓦片（**静态**，生成后永久缓存）。
+
+    * 纹理由整张地图尺度的噪声决定 → 整片水域连续、无重复花纹、无接缝
+    * 每块瓦片只计算一次 → 运行时零开销
+    * 水的动势由叠加的移动高光表现（见 make_glint）
+    """
     s = new_surface(TILE, TILE)
     base = PALETTE["water"]
     rect(s, 0, 0, TILE, TILE, base)
-    # 相位只随时间变化，保证相邻瓦片完全对齐（避免棋盘格）
-    ph = frame * math.pi / 4
+
+    px0 = tx * TILE
+    py0 = ty * TILE
     for y in range(TILE):
+        v = (py0 + y) / TILE * WAVE_SCALE
         for x in range(TILE):
-            # 周期为 16px 的波纹，横向纵向均可无缝平铺
-            v = math.sin((x + ph) * 2 * math.pi / TILE)
-            v += math.sin((y * 1.0 - ph * 0.6) * 2 * math.pi / TILE)
-            if v > 1.05:
-                px(s, x, y, PALETTE["water_pale"])
-            elif v > 0.55:
-                px(s, x, y, mix(base, PALETTE["water_pale"], 0.45))
-            elif v < -1.05:
-                px(s, x, y, PALETTE["water_deep"])
+            u = (px0 + x) / TILE * WAVE_SCALE
+            a = _smooth_noise(_WATER_NOISE_A, u, v)
+            b = _smooth_noise(_WATER_NOISE_B, u * 2.0, v * 2.0)
+            c = _water_color(a * 0.68 + b * 0.32)
+            if c is not None:
+                px(s, x, y, c)
     return s
+
+
+def make_glint() -> pygame.Surface:
+    """水面反光：柔和的十字/斜线高光。"""
+    s = new_surface(7, 7)
+    for r, a in ((2, 90), (1, 140)):
+        pygame.draw.circle(s, (255, 252, 232, a), (3, 3), r)
+    s.set_alpha(190)
+    return s
+
+
+def tile_water(frame: int) -> pygame.Surface:
+    """单张水瓦片（通用版本，不含世界坐标）。"""
+    return water_surface_at(0, 0)
 
 
 def tile_stone() -> pygame.Surface:
@@ -1061,6 +1139,7 @@ class AssetCache:
         self.misc["heart"] = make_heart()
         self.misc["coin"] = make_coin()
         self.misc["energy"] = make_energy_icon()
+        self.misc["glint"] = make_glint()
 
     def get(self, kind: str, idx: int = 0) -> pygame.Surface:
         lst = self.props.get(kind) or self.tiles.get(kind) or []

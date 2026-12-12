@@ -110,7 +110,9 @@ sprout-valley/
 │   ├── ui.py                # 中英混排衬线体 UI 框架
 │   └── game.py              # 主循环与状态机
 ├── tools/
-│   ├── selftest.py          # 63 项自动化自检
+│   ├── selftest.py          # 68 项单元自检
+│   ├── integration_test.py  # 35 项端到端集成测试
+│   ├── ui_regression_test.py # 28 项 UI 与存档回归测试
 │   └── screenshot.py        # 批量生成截图
 └── sprout/assets/audio/     # 生成的 BGM 与音效（31 个 WAV）
 ```
@@ -161,13 +163,23 @@ dest.blit(surf, (x, y + (h_cn - base)))
 ## 自检 / Testing
 
 ```bash
-python -m tools.selftest       # 63 项自动化测试
-python -m tools.screenshot     # 生成 13 张游戏截图
+python -m tools.selftest             # 68 项单元自检
+python -m tools.integration_test     # 35 项端到端集成测试
+python -m tools.ui_regression_test   # 28 项 UI 与存档回归测试
+python -m tools.screenshot           # 生成 13 张游戏截图
 ```
 
-自检覆盖：世界生成、碰撞、耕作、生长、收获、采矿、砍树、体力、
+**单元自检**覆盖：世界生成、碰撞、耕作、生长、收获、采矿、砍树、体力、
 出货经济、商店交易、钓鱼、对话好感、昼夜季节、天气、升级、存读档、
 渲染管线、地图切换、字体渲染。
+
+**集成测试**覆盖：完整游戏进程（播种→收获→出货→升级→对话送礼→制作→
+钓鱼→采矿→连续跨天→存读档往返→全场景渲染→性能基准）。
+
+**UI 回归**覆盖：HUD 元素不重叠、标题布局间距、菜单动画状态、
+面板打开动画、商店滚动、存档元组键、跨地图存档、极端状态渲染。
+
+当前性能：游戏场景 ~84fps，弹窗 ~102fps，动画进行中 ~82fps。
 
 ---
 

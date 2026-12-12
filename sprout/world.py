@@ -436,9 +436,9 @@ def gen_town(seed: int = 2) -> World:
     w.add(Object("house", 54, 30, variant=2, solid=False,
                  data={"label": "钟楼", "sub": "Clocktower"}))
 
-    # 广场市集摊位（用木箱与篝火表示）
-    for mx_, my_ in [(27, 19), (28, 19), (27, 25), (28, 25)]:
-        w.add(Object("chest", mx_, my_, solid=False,
+    # 广场市集摊位（用木箱表示），沿广场北侧一字排开
+    for mx_ in (27, 29, 31, 33):
+        w.add(Object("chest", mx_, 18, solid=False,
                      data={"label": "市集摊位", "sub": "Market Stall"}))
 
     # 告示牌
@@ -467,15 +467,13 @@ def gen_town(seed: int = 2) -> World:
                    (30, 14), (30, 32), (28, 22), (32, 22)]:
         w.add(Object("lamp", lx, ly, solid=False))
 
-    # 广场花坛围栏
-    for fx in range(26, 35):
-        for fy in (14, 30):
-            if w.object_at(fx, fy) is None:
-                w.add(Object("fence", fx, fy, solid=False))
-    for fy in range(14, 31):
-        for fx in (25, 35):
-            if w.object_at(fx, fy) is None:
-                w.add(Object("fence", fx, fy, solid=False))
+    # 广场花坛：只在四角做短围栏，避免围成"牢房"
+    for fx in range(25, 30):
+        w.add(Object("fence", fx, 15, solid=False))
+        w.add(Object("fence", fx, 29, solid=False))
+    for fy in range(15, 20):
+        w.add(Object("fence", 24, fy, solid=False))
+        w.add(Object("fence", 36, fy, solid=False))
 
     # 篝火（广场东侧，避免被站在中心的玩家遮挡）
     w.add(Object("campfire", 33, 20, solid=False))

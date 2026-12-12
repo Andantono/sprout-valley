@@ -9,6 +9,7 @@ Sprout Valley · UI 层
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -240,6 +241,35 @@ def divider(surf: pygame.Surface, x0: int, y: int, x1: int,
     surf.blit(line, (x0, y))
 
 
+def blend_panel(dest: pygame.Surface, src: pygame.Surface,
+                rect: pygame.Rect, anim: "PanelAnim") -> None:
+    """把面板内容按动画状态（缩放/位移/透明度）合成到主画面。
+
+    做法：
+      1. 把 src 按 anim.scale 缩放
+      2. 按 anim.alpha 调整整体透明度
+      3. 以 rect 为中心、加上 anim.offset 的上浮偏移合成
+    """
+    if anim is None or anim.t >= 1.0:
+        dest.blit(src, rect.topleft)
+        return
+
+    sw, sh = src.get_size()
+    scale = anim.scale
+    nw = max(1, int(sw * scale))
+    nh = max(1, int(sh * scale))
+    scaled = pygame.transform.smoothscale(src, (nw, nh))
+
+    a = anim.alpha
+    if a < 255:
+        scaled = scaled.copy()
+        scaled.set_alpha(a)
+
+    x = rect.x + (sw - nw) // 2
+    y = rect.y + (sh - nh) // 2 - int(anim.offset)
+    dest.blit(scaled, (x, y))
+
+
 def rule_title(surf: pygame.Surface, x: int, y: int, cn: str, en: str,
                 size: int = 20) -> int:
     """小节标题：中文大字 + 英文小字 + 细线。返回底部 y。"""
@@ -260,6 +290,65 @@ def shadow_text(surf: pygame.Surface, text: str, pos: Tuple[int, int],
     return r
 
 
+class AnimatedValue:
+    """带平滑过渡的数值（用于 HUD 数值、进度条等）。"""
+
+    def __init__(self, value: float, speed: float = 8.0) -> None:
+        self.value = float(value)
+        self.target = float(value)
+        self.speed = speed
+
+    def set(self, target: float) -> None:
+        self.target = float(target)
+
+    def update(self, dt: float) -> None:
+        if abs(self.value - self.target) < 0.01:
+            self.value = self.target
+            return
+        self.value += (self.target - self.value) * min(1.0, self.speed * dt)
+
+    @property
+    def done(self) -> bool:
+        return abs(self.value - self.target) < 0.01
+
+
+class PanelAnim:
+    """面板打开动画：轻微缩放 + 上浮 + 淡入。
+
+    面板本体绘制完成后，再用它叠加一层遮罩来制造"浮现"感；
+    同时提供 alpha / scale / offset 供调用方使用。
+    """
+
+    def __init__(self, dur: float = 0.18) -> None:
+        self.t = 1.0            # 0 → 1 的动画进度
+        self.dur = dur
+        self.offset = 0.0
+
+    def open(self) -> None:
+        self.t = 0.0
+
+    def update(self, dt: float) -> None:
+        if self.t < 1.0:
+            self.t = min(1.0, self.t + dt / max(0.001, self.dur))
+        self.offset = (1.0 - self.t) * 10
+
+    @property
+    def alpha(self) -> int:
+        return int(255 * min(1.0, self.t * 1.6))
+
+    @property
+    def scale(self) -> float:
+        # 轻微回弹：先到 1.04 再回到 1.0
+        if self.t >= 1.0:
+            return 1.0
+        e = self.t
+        return 0.965 + 0.075 * e - 0.04 * e * e
+
+    @property
+    def active(self) -> bool:
+        return self.t < 1.0
+
+
 # --------------------------------------------------------------------------
 # HUD
 # --------------------------------------------------------------------------
@@ -269,11 +358,45 @@ class HUD:
     def __init__(self, icons: Dict[str, pygame.Surface]) -> None:
         self.icons = icons
         self.pulse = 0.0
+        # 平滑数值
+        self._gold = AnimatedValue(0, 7.0)
+        self._energy = AnimatedValue(100, 9.0)
+        self._hp = AnimatedValue(100, 9.0)
+        self._notif_alpha = AnimatedValue(0, 12.0)
+        self._notif_slide = 0.0
+        self._hotbar_pop = [0.0] * 10
+        self._last_selected = 0
+
+    def update(self, dt: float, player=None) -> None:
+        """推进动画状态。player 存在时同步目标值。"""
+        self.pulse += dt
+        if player is not None:
+            self._gold.set(player.gold)
+            self._energy.set(player.energy)
+            self._hp.set(player.hp)
+        self._gold.update(dt)
+        self._energy.update(dt)
+        self._hp.update(dt)
+        self._notif_alpha.update(dt)
+        for i in range(len(self._hotbar_pop)):
+            if self._hotbar_pop[i] > 0:
+                self._hotbar_pop[i] = max(0.0, self._hotbar_pop[i] - dt * 4.5)
+
+    def pop_hotbar(self, index: int) -> None:
+        """快捷栏切换时弹出一次。"""
+        if 0 <= index < len(self._hotbar_pop):
+            self._hotbar_pop[index] = 1.0
 
     def draw(self, surf: pygame.Surface, player, clock, wx: pygame.Surface,
              view_w: int, view_h: int, notification: str = "",
              notif_t: float = 0.0) -> None:
-        self.pulse += 0.05
+        # 同步动画目标值
+        self._gold.set(player.gold)
+        self._energy.set(player.energy)
+        self._hp.set(player.hp)
+        if player.selected != self._last_selected:
+            self.pop_hotbar(player.selected)
+            self._last_selected = player.selected
 
         # ---- 左上：日期与时钟 ----
         p = pygame.Rect(16, 14, 250, 62)
@@ -302,48 +425,71 @@ class HUD:
         draw_mixed(surf, wname.get(clock.weather, ""), (p.right - 14, p.y + 38),
                    12, PALETTE["ink_soft"], align="right")
 
-        # ---- 右上：金币 ----
-        gp = pygame.Rect(view_w - 132, 14, 116, 34)
+        # ---- 右上：金币（数字平滑滚动）----
+        gp = pygame.Rect(view_w - 140, 14, 124, 34)
         panel(surf, gp, PALETTE["paper"], 214, PALETTE["ink"], 120)
         if "gold_coin" in self.icons:
-            surf.blit(self.icons["gold_coin"], (gp.x + 9, gp.y + 11))
-        draw_mixed(surf, f"{player.gold:,}", (gp.right - 12, gp.y + 9), 17,
-                   PALETTE["ink"], align="right")
+            # 金币轻微跳动，暗示数值变化
+            bob = int(abs((self._gold.value - self._gold.target)) * 0.6)
+            surf.blit(self.icons["gold_coin"], (gp.x + 9, gp.y + 11 - bob))
+        draw_mixed(surf, f"{int(round(self._gold.value)):,}",
+                   (gp.right - 12, gp.y + 9), 17, PALETTE["ink"], align="right")
 
         # ---- 右下：体力 / 生命 ----
-        stats = pygame.Rect(view_w - 132, view_h - 76, 116, 62)
+        # 布局：图标 | 进度条 | 数值（三段横向，互不重叠）
+        stats = pygame.Rect(view_w - 148, view_h - 70, 132, 56)
         panel(surf, stats, PALETTE["paper"], 214, PALETTE["ink"], 120)
-        # 体力条
+        icon_x = stats.x + 8
+        bar_x = stats.x + 26
+        bar_w = 52
+        num_x = stats.right - 10
+
+        # 体力行
+        e_ratio = max(0.0, min(1.0, self._energy.value / max(1, player.max_energy)))
+        low = e_ratio <= 0.25
         if "energy" in self.icons:
-            surf.blit(self.icons["energy"], (stats.x + 9, stats.y + 8))
-        e_ratio = max(0, min(1, player.energy / max(1, player.max_energy)))
-        bar_x = stats.x + 24
-        bar_w = stats.right - bar_x - 12
-        pygame.draw.rect(surf, PALETTE["paper_dim"], (bar_x, stats.y + 11, bar_w, 7))
+            surf.blit(self.icons["energy"], (icon_x, stats.y + 8))
+        # 低体力时条闪烁
+        flash = (math.sin(self.pulse * 7) * 0.5 + 0.5) if low else 0.0
         ec = PALETTE["leaf"] if e_ratio > 0.3 else PALETTE["rose"]
-        pygame.draw.rect(surf, ec, (bar_x, stats.y + 11, int(bar_w * e_ratio), 7))
-        pygame.draw.rect(surf, PALETTE["ink"], (bar_x, stats.y + 11, bar_w, 7), 1)
-        draw_mixed(surf, f"{int(player.energy)}/{player.max_energy}",
-                   (stats.right - 12, stats.y + 22), 11, PALETTE["ink_soft"],
-                   align="right")
-        # 生命条
+        if flash > 0:
+            ec = mix(ec, (255, 236, 200), flash * 0.55)
+        pygame.draw.rect(surf, PALETTE["paper_dim"], (bar_x, stats.y + 11, bar_w, 8))
+        pygame.draw.rect(surf, ec, (bar_x, stats.y + 11, int(bar_w * e_ratio), 8))
+        pygame.draw.rect(surf, PALETTE["ink"], (bar_x, stats.y + 11, bar_w, 8), 1)
+        draw_mixed(surf, f"{int(round(self._energy.value))}",
+                   (num_x, stats.y + 10), 11, PALETTE["ink_soft"], align="right")
+
+        # 生命行
+        h_ratio = max(0.0, min(1.0, self._hp.value / max(1, player.max_hp)))
+        hurt = h_ratio <= 0.35
         if "heart" in self.icons:
-            surf.blit(self.icons["heart"], (stats.x + 9, stats.y + 30))
-        h_ratio = max(0, min(1, player.hp / max(1, player.max_hp)))
-        pygame.draw.rect(surf, PALETTE["paper_dim"], (bar_x, stats.y + 32, bar_w, 7))
-        pygame.draw.rect(surf, PALETTE["rose"], (bar_x, stats.y + 32,
-                                                int(bar_w * h_ratio), 7))
-        pygame.draw.rect(surf, PALETTE["ink"], (bar_x, stats.y + 32, bar_w, 7), 1)
+            surf.blit(self.icons["heart"], (icon_x, stats.y + 30))
+        hc = PALETTE["rose"]
+        if hurt:
+            hc = mix(hc, (255, 240, 240),
+                     (math.sin(self.pulse * 6) * 0.5 + 0.5) * 0.5)
+        pygame.draw.rect(surf, PALETTE["paper_dim"], (bar_x, stats.y + 33, bar_w, 8))
+        pygame.draw.rect(surf, hc, (bar_x, stats.y + 33, int(bar_w * h_ratio), 8))
+        pygame.draw.rect(surf, PALETTE["ink"], (bar_x, stats.y + 33, bar_w, 8), 1)
+        draw_mixed(surf, f"{int(round(self._hp.value))}",
+                   (num_x, stats.y + 32), 11, PALETTE["ink_soft"], align="right")
 
         # ---- 底部：快捷栏 ----
         self.draw_hotbar(surf, player, view_w, view_h)
 
-        # ---- 通知 ----
+        # ---- 通知（淡入 + 上浮 + 淡出）----
         if notification and notif_t > 0:
-            alpha = int(min(255, 255 * notif_t / 0.8))
-            fnt = FONTS.cn(15)
+            self._notif_alpha.set(1.0)
+        else:
+            self._notif_alpha.set(0.0)
+        alpha = int(255 * self._notif_alpha.value)
+        if alpha > 4:
             tw, th = measure_mixed(notification, 15)
-            nb = pygame.Rect(view_w // 2 - tw // 2 - 18, view_h - 116, tw + 36, th + 16)
+            # 淡入时轻微上浮
+            slide = int((1.0 - self._notif_alpha.value) * 8)
+            nb = pygame.Rect(view_w // 2 - tw // 2 - 18,
+                             view_h - 116 + slide, tw + 36, th + 16)
             p2 = pygame.Surface((nb.w, nb.h), pygame.SRCALPHA)
             pygame.draw.rect(p2, (245, 241, 233, min(238, alpha)),
                              pygame.Rect(0, 0, nb.w, nb.h), border_radius=3)
@@ -351,7 +497,7 @@ class HUD:
             pygame.draw.rect(surf, (*PALETTE["ink"], min(200, alpha)), nb, 1,
                              border_radius=3)
             draw_mixed(surf, notification, (nb.centerx, nb.y + 8), 15,
-                       PALETTE["ink"], align="center")
+                       (*PALETTE["ink"], alpha), align="center")
 
     def draw_hotbar(self, surf: pygame.Surface, player, view_w: int,
                     view_h: int) -> None:
@@ -364,6 +510,21 @@ class HUD:
         for i in range(n):
             r = pygame.Rect(x0 + i * (slot + gap), y0, slot, slot)
             sel = (i == player.selected)
+            # 选中格放大回弹动画
+            pop = self._hotbar_pop[i] if i < len(self._hotbar_pop) else 0.0
+            if pop > 0:
+                scale = 1.0 + 0.22 * pop
+                w2 = int(slot * scale)
+                h2 = int(slot * scale)
+                r = pygame.Rect(r.centerx - w2 // 2, r.centery - h2 // 2, w2, h2)
+            # 选中格的柔和光晕（画在格子下方）
+            if sel:
+                gl = pygame.Surface((slot + 10, slot + 10), pygame.SRCALPHA)
+                pygame.draw.rect(gl, (*PALETTE["gold"], 42),
+                                 pygame.Rect(0, 0, gl.get_width(), gl.get_height()),
+                                 border_radius=5)
+                surf.blit(gl, (r.centerx - gl.get_width() // 2,
+                               r.centery - gl.get_height() // 2))
             panel(surf, r, PALETTE["paper"], 226 if not sel else 246,
                   PALETTE["ink"], 200 if sel else 110, radius=2, shadow=False)
             if sel:
@@ -374,11 +535,12 @@ class HUD:
                 if icon:
                     surf.blit(icon, (r.centerx - icon.get_width() // 2,
                                      r.centery - icon.get_height() // 2))
-                if ITEMS.get(key) and ITEMS[key].category == "tool":
-                    pass
             else:
                 draw_mixed(surf, str(i + 1), (r.centerx, r.y + 8), 11,
                            PALETTE["paper_dim"], align="center")
+            # 快捷键数字角标（左上角，不压住图标）
+            draw_mixed(surf, str(i + 1), (r.x + 3, r.y + 2), 9,
+                       PALETTE["ink_soft"], align="left")
 
 
 # --------------------------------------------------------------------------
@@ -539,14 +701,11 @@ def draw_title(surf: pygame.Surface, t: float) -> None:
                PALETTE["ink_soft"], PALETTE["gold"], align="center")
 
 
-import math  # noqa: E402  (供 draw_title 使用)
-
-
 # --------------------------------------------------------------------------
 # 菜单按钮
 # --------------------------------------------------------------------------
 class Menu:
-    """垂直菜单，按钮带柔和悬停与选中态。"""
+    """垂直菜单：选中项平滑过渡 + 鼠标悬停高亮 + 滑动指示条。"""
 
     def __init__(self, items: List[Tuple[str, str, str]]) -> None:
         # (中文, 英文, 动作)
@@ -554,26 +713,81 @@ class Menu:
         self.index = 0
         self.hover = -1
         self.rect = pygame.Rect(0, 0, 0, 0)
+        # 动画
+        self._marker_y = 0.0       # 指示条当前位置（像素）
+        self._marker_init = False
+        self._hl = [0.0] * len(items)   # 每项的悬停/选中高亮强度
+        self._t = 0.0
 
     def layout(self, cx: int, cy: int, w: int = 260, gap: int = 44) -> None:
         h = len(self.items) * gap
         self.rect = pygame.Rect(cx - w // 2, cy - h // 2, w, h)
 
+    def update(self, dt: float) -> None:
+        """推进高亮动画。"""
+        self._t += dt
+        for i in range(len(self.items)):
+            target = 1.0 if (i == self.index or i == self.hover) else 0.0
+            self._hl[i] += (target - self._hl[i]) * min(1.0, dt * 14)
+        # 指示条滑动
+        target_y = self.rect.y + self.index * 44
+        if not self._marker_init:
+            self._marker_y = target_y
+            self._marker_init = True
+        else:
+            self._marker_y += (target_y - self._marker_y) * min(1.0, dt * 18)
+
+    def update_hover(self, mouse: Tuple[int, int]) -> None:
+        """根据鼠标位置更新悬停项。"""
+        self.hover = -1
+        for i in range(len(self.items)):
+            r = pygame.Rect(self.rect.x, self.rect.y + i * 44,
+                            self.rect.w, 38)
+            if r.collidepoint(mouse):
+                self.hover = i
+                return
+
     def draw(self, surf: pygame.Surface, t: float) -> None:
+        # 整块菜单的半透明底板，保证在任何背景上都有足够对比度
+        board = pygame.Surface((self.rect.w + 24, self.rect.h + 16),
+                               pygame.SRCALPHA)
+        pygame.draw.rect(board, (246, 242, 234, 150),
+                         pygame.Rect(0, 0, board.get_width(), board.get_height()),
+                         border_radius=6)
+        surf.blit(board, (self.rect.x - 12, self.rect.y - 8))
+
+        # 滑动指示条
+        if self._marker_init:
+            mr = pygame.Rect(self.rect.x, int(self._marker_y),
+                             self.rect.w, 38)
+            glow = pygame.Surface((mr.w + 12, mr.h + 12), pygame.SRCALPHA)
+            pygame.draw.rect(glow, (*PALETTE["gold"], 34),
+                             pygame.Rect(0, 0, glow.get_width(), glow.get_height()),
+                             border_radius=5)
+            surf.blit(glow, (mr.x - 6, mr.y - 6))
+
         for i, (cn, en, _) in enumerate(self.items):
             y = self.rect.y + i * 44
             r = pygame.Rect(self.rect.x, y, self.rect.w, 38)
             sel = (i == self.index)
+            hl = self._hl[i] if i < len(self._hl) else 0.0
+
+            if hl > 0.02:
+                # 悬停/选中背景（强度随动画过渡）
+                panel(surf, r, PALETTE["paper"], int(236 * hl),
+                      PALETTE["ink"], int(190 * hl), radius=2, shadow=False)
             if sel:
-                panel(surf, r, PALETTE["paper"], 236, PALETTE["ink"], 190,
-                      radius=2, shadow=False)
                 pygame.draw.rect(surf, PALETTE["gold"], r, 1, border_radius=2)
                 # 左侧标记
                 pygame.draw.rect(surf, PALETTE["gold"],
                                  (r.x + 6, r.y + 10, 3, 18))
-            draw_mixed(surf, cn, (r.centerx, r.y + 5), 17, PALETTE["ink"],
+
+            # 文字：选中时轻微右移并变亮
+            dx = int(4 * hl)
+            text_col = PALETTE["ink"] if hl > 0.5 else PALETTE["ink_soft"]
+            draw_mixed(surf, cn, (r.centerx + dx, r.y + 5), 17, text_col,
                        align="center")
-            draw_mixed(surf, en.upper(), (r.centerx, r.y + 23), 10,
+            draw_mixed(surf, en.upper(), (r.centerx + dx, r.y + 23), 10,
                        PALETTE["ink_soft"], PALETTE["gold"], align="center")
 
     def move(self, d: int) -> None:

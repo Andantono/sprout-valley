@@ -775,7 +775,7 @@ def advance_day(worlds: Dict[str, World], player: Player, clock: Clock,
 # --------------------------------------------------------------------------
 def save_game(player: Player, clock: Clock, worlds: Dict[str, World],
               slot: int = 0, quests=None, achievements=None,
-              collection=None) -> str:
+              collection=None, world_key: str = "farm") -> str:
     os.makedirs(SAVE_DIR, exist_ok=True)
     path = os.path.join(SAVE_DIR, f"save_{slot}.json")
     data = {
@@ -789,12 +789,17 @@ def save_game(player: Player, clock: Clock, worlds: Dict[str, World],
             "level": player.level, "exp": player.exp, "exp_next": player.exp_next,
             "inventory": player.inventory,
             "hotbar": player.hotbar, "selected": player.selected,
-            "basket": player.basket, "chests": player.chests,
+            "basket": player.basket,
+            # 箱子用元组键做索引，JSON 无法直接序列化 —— 存盘时转成字符串
+            "chests": {("|".join(str(x) for x in k) if isinstance(k, tuple)
+                        else str(k)): v for k, v in player.chests.items()},
             "friendship": player.friendship,
             "stats": player.stats,
             "money_earned_total": player.money_earned_total,
         },
         "worlds": {},
+        # 玩家当前所在的地图（读档时恢复，避免进度错乱）
+        "world_key": world_key,
     }
     if quests is not None:
         data["quests"] = quests.to_dict()
@@ -822,15 +827,16 @@ def save_game(player: Player, clock: Clock, worlds: Dict[str, World],
 
 def load_game(player: Player, clock: Clock, worlds: Dict[str, World],
               slot: int = 0, quests=None, achievements=None,
-              collection=None) -> bool:
+              collection=None) -> Tuple[bool, str]:
+    """读档。返回 (是否成功, 所在地图 key)。"""
     path = os.path.join(SAVE_DIR, f"save_{slot}.json")
     if not os.path.exists(path):
-        return False
+        return False, "farm"
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
-        return False
+        return False, "farm"
 
     cd = data.get("clock", {})
     for k in ("year", "season_idx", "day", "minute", "weather", "tomorrow_weather"):
@@ -840,9 +846,21 @@ def load_game(player: Player, clock: Clock, worlds: Dict[str, World],
     pd = data.get("player", {})
     for k in ("x", "y", "gold", "energy", "max_energy", "hp", "max_hp",
               "level", "exp", "exp_next", "inventory", "hotbar", "selected",
-              "basket", "chests", "friendship", "stats", "money_earned_total"):
+              "basket", "friendship", "stats", "money_earned_total"):
         if k in pd:
             setattr(player, k, pd[k])
+
+    # 箱子：存盘时键被转成字符串，读回来时还原成元组
+    chests = {}
+    for k, v in (pd.get("chests") or {}).items():
+        parts = k.split("|")
+        if len(parts) == 3:
+            try:
+                k = (parts[0], int(parts[1]), int(parts[2]))
+            except ValueError:
+                k = parts[0]
+        chests[k] = v
+    player.chests = chests
 
     wd = data.get("worlds", {})
     for key, w in worlds.items():
@@ -876,7 +894,11 @@ def load_game(player: Player, clock: Clock, worlds: Dict[str, World],
         achievements.from_dict(data["achievements"])
     if collection is not None and "collection" in data:
         collection.from_dict(data["collection"])
-    return True
+    # 恢复到存档时所在的地图
+    wk = data.get("world_key", "farm")
+    if wk not in worlds:
+        wk = "farm"
+    return True, wk
 
 
 def has_save(slot: int = 0) -> bool:

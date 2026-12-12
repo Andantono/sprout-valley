@@ -225,6 +225,10 @@ class Particles:
 # --------------------------------------------------------------------------
 # 游戏状态机
 # --------------------------------------------------------------------------
+# 需要弹窗动画的界面
+PANEL_SCENES = ("inventory", "shop", "quests", "craft", "codex", "settings")
+
+
 # 图鉴分类页：(中文名, 英文名, 内部类别 key)
 CODEX_PAGES = [
     ("作物", "Crops", "crop"),
@@ -340,6 +344,10 @@ class Game:
         self.hud = HUD(CACHE.misc)
         self.shop_sel = 0
         self.shop_mode = "buy"
+        self.shop_scroll = 0
+        # 商店类型与库存（open_shop 会重新填充，这里给默认值防止未初始化）
+        self.shop_kind = "general"
+        self.shop_stock: List[str] = []
         self.selected_map = "farm"
         self.settings_idx = 0
         self.settings = {"music": 0.55, "sfx": 0.6, "scale": SCALE}
@@ -360,6 +368,7 @@ class Game:
         self.combat = CombatSystem()
         self.minimap = Minimap()
         self.settings_state = SettingsState()
+        self.panel_anim = ui.PanelAnim(0.18)
         self.settings_return = Scene.TITLE
         self.save_slot = 0
         # 读取上次保存的偏好
@@ -453,6 +462,12 @@ class Game:
     def map_defs(self) -> Dict[str, object]:
         """返回 {key: MapDef}，供小地图与场景切换使用。"""
         return {k: w.md for k, w in self.worlds.items()}
+
+    def set_scene(self, scene: str) -> None:
+        """切换场景（弹窗类界面会触发打开动画）。"""
+        self.scene = scene
+        if scene in PANEL_SCENES:
+            self.panel_anim.open()
 
     def notify(self, text: str, dur: float = 2.4) -> None:
         self.notif = text
@@ -591,30 +606,37 @@ class Game:
                 self.scene = Scene.PLAY
             elif key in (pygame.K_UP, pygame.K_w):
                 self.shop_sel = max(0, self.shop_sel - 1)
+                self._sync_shop_scroll()
             elif key in (pygame.K_DOWN, pygame.K_s):
                 self.shop_sel += 1
+                self._sync_shop_scroll()
+            elif key == pygame.K_PAGEUP:
+                self.shop_scroll = max(0, self.shop_scroll - 28 * 5)
+            elif key == pygame.K_PAGEDOWN:
+                self.shop_scroll += 28 * 5
             elif key in (pygame.K_RETURN, pygame.K_SPACE):
                 self.shop_buy()
             elif key == pygame.K_TAB:
                 self.shop_mode = "sell" if self.shop_mode == "buy" else "buy"
                 self.shop_sel = 0
+                self.shop_scroll = 0
             return
 
         if self.scene == Scene.PLAY:
             if key == pygame.K_ESCAPE:
                 self.scene = Scene.PAUSED
             elif key in (pygame.K_i, pygame.K_TAB):
-                self.scene = Scene.INVENTORY
+                self.set_scene(Scene.INVENTORY)
             elif key == pygame.K_j:
                 self.open_quests_panel()
             elif key == pygame.K_c:
-                self.scene = Scene.CODEX
+                self.set_scene(Scene.CODEX)
                 self.codex_page = 0
             elif key == pygame.K_m:
                 self.minimap.show = not self.minimap.show
                 self.audio.play("click")
             elif key == pygame.K_k:
-                self.scene = Scene.CRAFT
+                self.set_scene(Scene.CRAFT)
                 self.craft_sel = 0
             elif key == pygame.K_e:
                 self.interact()
@@ -646,15 +668,36 @@ class Game:
             self.start_new_game()
         elif action == "continue":
             slot = self.save_slot
-            if has_save(slot) and load_game(
-                    self.player, self.clock_sys, self.worlds, slot=slot,
-                    quests=self.quests, achievements=self.achievements,
-                    collection=self.collection):
-                self.world_key = "farm"
-                self.world = self.worlds["farm"]
-                wx, wy = self.world.spawn
-                self.player.x = wx * TILE + 8
-                self.player.y = wy * TILE + 8
+            ok, wk = load_game(
+                self.player, self.clock_sys, self.worlds, slot=slot,
+                quests=self.quests, achievements=self.achievements,
+                collection=self.collection)
+            if ok:
+                # 恢复到存档时所在的地图与坐标（player.x/y 已由 load_game 恢复）
+                self.world_key = wk if wk in self.worlds else "farm"
+                self.world = self.worlds[self.world_key]
+                # 若存档坐标不可站立，就近找一个可走格；实在找不到才回出生点
+                if not self.world.walkable(self.player.tile_x,
+                                           self.player.tile_y):
+                    found = False
+                    for radius in range(1, 12):
+                        for dy in range(-radius, radius + 1):
+                            for dx in range(-radius, radius + 1):
+                                nx = self.player.tile_x + dx
+                                ny = self.player.tile_y + dy
+                                if self.world.walkable(nx, ny):
+                                    self.player.x = nx * TILE + TILE // 2
+                                    self.player.y = ny * TILE + TILE // 2
+                                    found = True
+                                    break
+                            if found:
+                                break
+                        if found:
+                            break
+                    if not found:
+                        wx, wy = self.world.spawn
+                        self.player.x = wx * TILE + TILE // 2
+                        self.player.y = wy * TILE + TILE // 2
                 self.scene = Scene.PLAY
                 self.weather_fx.set(self.clock_sys.weather, BASE_W, BASE_H)
                 self.notify(f"欢迎回来 · Welcome back（槽位 {slot + 1}）", 3.0)
@@ -664,7 +707,7 @@ class Game:
         elif action == "settings":
             self.settings_return = Scene.TITLE
             self.settings_state.index = 0
-            self.scene = Scene.SETTINGS
+            self.set_scene(Scene.SETTINGS)
         elif action == "quit":
             self.running = False
         elif action == "resume":
@@ -672,11 +715,11 @@ class Game:
         elif action == "settings" and self.scene == Scene.PAUSED:
             self.settings_return = Scene.PAUSED
             self.settings_state.index = 0
-            self.scene = Scene.SETTINGS
+            self.set_scene(Scene.SETTINGS)
         elif action == "save":
             save_game(self.player, self.clock_sys, self.worlds, slot=self.save_slot,
                           quests=self.quests, achievements=self.achievements,
-                          collection=self.collection)
+                          collection=self.collection, world_key=self.world_key)
             self.notify("已保存 · Saved")
             self.scene = Scene.PLAY
         elif action == "title":
@@ -780,7 +823,7 @@ class Game:
 
     def open_quests_panel(self) -> None:
         """打开任务日志。"""
-        self.scene = Scene.QUESTS
+        self.set_scene(Scene.QUESTS)
 
     def check_achievements(self) -> None:
         newly = self.achievements.check(self.player, self.clock_sys)
@@ -971,7 +1014,7 @@ class Game:
 
         # 6. 箱子
         if obj and obj.kind == "chest":
-            self.scene = Scene.INVENTORY
+            self.set_scene(Scene.INVENTORY)
             self.audio.play("open")
             return
 
@@ -1028,9 +1071,25 @@ class Game:
         self.shop_kind = kind
         self.shop_sel = 0
         self.shop_mode = "buy"
+        self.shop_scroll = 0
         self.shop_stock = self.shop.ensure_stock(kind, self.clock_sys.day, self.rng)
-        self.scene = Scene.SHOP
+        self.set_scene(Scene.SHOP)
         self.audio.play("open")
+
+    def _sync_shop_scroll(self) -> None:
+        """确保选中项在可视区域内（列表滚动跟随）。"""
+        items = (self.shop_stock if self.shop_mode == "buy"
+                 else list(self.player.inventory.keys()))
+        if not items:
+            self.shop_scroll = 0
+            return
+        self.shop_sel = max(0, min(self.shop_sel, len(items) - 1))
+        row = self.shop_sel
+        if row < self.shop_scroll // 28:
+            self.shop_scroll = row * 28
+        elif row > self.shop_scroll // 28 + 10:
+            self.shop_scroll = (row - 10) * 28
+        self.shop_scroll = max(0, self.shop_scroll)
 
     def shop_buy(self) -> None:
         p = self.player
@@ -1086,6 +1145,10 @@ class Game:
         self.frame += 1
         self.title_t += dt
         self.notif_t = max(0.0, self.notif_t - dt)
+        # HUD 动画推进（数值平滑、快捷栏回弹）——所有场景都要走
+        self.hud.update(dt, self.player)
+        # 弹窗打开动画
+        self.panel_anim.update(dt)
 
         if self.fade_dir:
             # 约 1.1 秒完成一次淡入淡出
@@ -1101,7 +1164,9 @@ class Game:
                 self.fade_dir = 0
 
         if self.scene == Scene.TITLE:
-            self.menu.rect = pygame.Rect(BASE_W // 2 - 130, 330, 260, 176)
+            self.menu.rect = pygame.Rect(BASE_W // 2 - 130, 296, 260, 176)
+            self.menu.update(dt)
+            self.menu.update_hover(self._screen_to_logic(pygame.mouse.get_pos()))
             return
 
         if self.scene == Scene.PLAY:
@@ -1115,7 +1180,14 @@ class Game:
         elif self.scene == Scene.SHOP:
             pass
         elif self.scene == Scene.PAUSED:
-            pass
+            # 暂停菜单的布局在 draw_pause 里设置，这里先按同样规则定位，
+            # 否则动画计算会用到未初始化的矩形
+            pr = pygame.Rect(BASE_W // 2 - 170, BASE_H // 2 - 168, 340, 336)
+            self.pause_menu.rect = pygame.Rect(pr.x + 30, pr.y + 90,
+                                              pr.w - 60, 220)
+            self.pause_menu.update(dt)
+            self.pause_menu.update_hover(
+                self._screen_to_logic(pygame.mouse.get_pos()))
 
         self.particles.update(dt)
         self.combat.update(dt)
@@ -1350,14 +1422,14 @@ class Game:
             ui.draw_title(s, self.title_t)
             self.menu.draw(s, self.title_t)
             hint = "↑↓ 选择   Enter 确认 · Navigate & Confirm"
-            draw_mixed(s, hint, (BASE_W // 2, BASE_H - 34), 12,
+            draw_mixed(s, hint, (BASE_W // 2, BASE_H - 24), 12,
                        PALETTE["ink_soft"], PALETTE["gold"], align="center")
             # 存档槽位提示
             slot = self.save_slot
             exists = has_save(slot)
             info = (f"存档槽位 {slot + 1} · "
                     f"{'已有存档' if exists else '空槽位'}")
-            draw_mixed(s, info, (BASE_W // 2, BASE_H - 54), 11,
+            draw_mixed(s, info, (BASE_W // 2, BASE_H - 44), 11,
                        PALETTE["ink_soft"], PALETTE["gold"], align="center")
             self.blit_to_screen()
             return
@@ -1370,10 +1442,9 @@ class Game:
 
         if self.scene == Scene.DIALOG:
             self.draw_dialog(s)
-        elif self.scene == Scene.INVENTORY:
-            self.draw_inventory(s)
-        elif self.scene == Scene.SHOP:
-            self.draw_shop(s)
+        elif self.scene in PANEL_SCENES:
+            # 弹窗类界面：渲染到离屏画布，再以动画（缩放/上浮/淡入）合成
+            self._render_panel(s)
         elif self.scene == Scene.PAUSED:
             self.draw_pause(s)
         elif self.scene == Scene.QUESTS:
@@ -1401,6 +1472,42 @@ class Game:
             s.blit(veil, (0, 0))
 
         self.blit_to_screen()
+
+    # ------------------------------------------------------------------
+    def _render_panel(self, s: pygame.Surface) -> None:
+        """把弹窗类界面渲染到离屏画布，再以动画合成到主画面。"""
+        anim = self.panel_anim
+        # 暗化遮罩（随面板一起淡入）
+        veil = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        veil.fill((24, 20, 28, int(130 * anim.alpha / 255)))
+        s.blit(veil, (0, 0))
+
+        # 离屏画布
+        buf = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        buf.fill((0, 0, 0, 0))
+        if self.scene == Scene.INVENTORY:
+            self.draw_inventory(buf)
+        elif self.scene == Scene.SHOP:
+            self.draw_shop(buf)
+        elif self.scene == Scene.QUESTS:
+            self.draw_quests(buf)
+        elif self.scene == Scene.CRAFT:
+            self.draw_craft(buf)
+        elif self.scene == Scene.CODEX:
+            self.draw_codex(buf)
+        elif self.scene == Scene.SETTINGS:
+            self.draw_settings(buf)
+
+        # 动画合成（缩放 + 上浮 + 淡入）
+        if anim.t >= 1.0:
+            s.blit(buf, (0, 0))
+            return
+        scale = anim.scale
+        nw = max(1, int(BASE_W * scale))
+        nh = max(1, int(BASE_H * scale))
+        scaled = pygame.transform.smoothscale(buf, (nw, nh))
+        scaled.set_alpha(anim.alpha)
+        s.blit(scaled, ((BASE_W - nw) // 2, (BASE_H - nh) // 2 - int(anim.offset)))
 
     def draw_damage_numbers(self, s: pygame.Surface) -> None:
         """飘出的伤害数字。"""
@@ -1786,9 +1893,6 @@ class Game:
 
     def draw_inventory(self, s: pygame.Surface) -> None:
         """背包界面：左背包、右信息，极简网格。"""
-        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        overlay.fill((24, 20, 28, 130))
-        s.blit(overlay, (0, 0))
 
         inv_keys = list(self.player.inventory.keys())
         slots: List[Optional[str]] = list(inv_keys)
@@ -1846,10 +1950,10 @@ class Game:
         self.container.draw_tooltip(s, hover_key, self.player.inventory, mx, my)
 
     def draw_shop(self, s: pygame.Surface) -> None:
-        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        overlay.fill((24, 20, 28, 130))
-        s.blit(overlay, (0, 0))
-
+        # 库存未填充时（例如直接按键进入）自动补齐
+        if not self.shop_stock:
+            self.shop_stock = self.shop.ensure_stock(self.shop_kind,
+                                                     self.clock_sys.day, self.rng)
         w, h = 620, 430
         r = pygame.Rect(BASE_W // 2 - w // 2, BASE_H // 2 - h // 2, w, h)
         panel(s, r, PALETTE["paper"], 248, PALETTE["ink"], 210,
@@ -1878,14 +1982,18 @@ class Game:
         else:
             items = list(self.player.inventory.keys())
 
-        for i, key in enumerate(items[:11]):
-            if i >= 11:
-                break
+        # 列表可视区域与滚动
+        list_h = 11 * 28
+        max_scroll = max(0, len(items) * 28 - list_h)
+        self.shop_scroll = max(0, min(self.shop_scroll, max_scroll))
+        visible = items[max_scroll // 28: max_scroll // 28 + 11]
+
+        for i, key in enumerate(visible):
             item = ITEMS.get(key)
             if not item:
                 continue
             ir = pygame.Rect(r.x + 26, list_y + i * 28, w - 52, 26)
-            sel = (i == self.shop_sel)
+            sel = (i + max_scroll // 28 == self.shop_sel)
             if sel:
                 panel(s, ir, PALETTE["paper_warm"], 255, PALETTE["ink"], 170,
                       radius=2, shadow=False)
@@ -1906,14 +2014,23 @@ class Game:
                 draw_mixed(s, f"×{n}  →  {item.sell}G", (ir.right - 12, ir.y + 6),
                            12, PALETTE["ink"], align="right")
 
+        # 滚动条
+        if max_scroll > 0:
+            track_h = list_h
+            bar_y = list_y
+            knob_h = max(20, int(track_h * list_h / (len(items) * 28)))
+            knob_y = bar_y + int((track_h - knob_h) *
+                                 (self.shop_scroll / max(1, max_scroll)))
+            pygame.draw.rect(s, PALETTE["paper_dim"],
+                             (r.right - 20, bar_y, 3, track_h))
+            pygame.draw.rect(s, PALETTE["gold"],
+                             (r.right - 20, knob_y, 3, knob_h))
+
         draw_mixed(s, "↑↓ 选择   Enter 交易   Tab 切换买卖   ESC 离开",
                    (r.centerx, r.bottom - 30), 11, PALETTE["ink_soft"],
                    PALETTE["gold"], align="center")
 
     def draw_pause(self, s: pygame.Surface) -> None:
-        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        overlay.fill((24, 20, 28, 150))
-        s.blit(overlay, (0, 0))
         r = pygame.Rect(BASE_W // 2 - 170, BASE_H // 2 - 168, 340, 336)
         panel(s, r, PALETTE["paper"], 246, PALETTE["ink"], 200,
               accent=PALETTE["gold"])
@@ -1943,9 +2060,6 @@ class Game:
 
     def draw_codex(self, s: pygame.Surface) -> None:
         """图鉴：分类展示收集进度。"""
-        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        overlay.fill((24, 20, 28, 140))
-        s.blit(overlay, (0, 0))
 
         w, h = 660, 440
         r = pygame.Rect(BASE_W // 2 - w // 2, max(16, BASE_H // 2 - h // 2), w, h)
@@ -2041,9 +2155,6 @@ class Game:
 
     def draw_settings(self, s: pygame.Surface) -> None:
         """设置面板。"""
-        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        overlay.fill((24, 20, 28, 150))
-        s.blit(overlay, (0, 0))
 
         w, h = 560, 400
         r = pygame.Rect(BASE_W // 2 - w // 2, BASE_H // 2 - h // 2, w, h)
@@ -2128,9 +2239,6 @@ class Game:
 
     def draw_craft(self, s: pygame.Surface) -> None:
         """制作面板。"""
-        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        overlay.fill((24, 20, 28, 140))
-        s.blit(overlay, (0, 0))
 
         w, h = 620, 440
         r = pygame.Rect(BASE_W // 2 - w // 2, max(16, BASE_H // 2 - h // 2), w, h)
@@ -2188,9 +2296,6 @@ class Game:
 
     def draw_quests(self, s: pygame.Surface) -> None:
         """任务日志与成就面板。"""
-        overlay = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
-        overlay.fill((24, 20, 28, 140))
-        s.blit(overlay, (0, 0))
 
         w, h = 660, 460
         r = pygame.Rect(BASE_W // 2 - w // 2, max(16, BASE_H // 2 - h // 2), w, h)
@@ -2242,17 +2347,24 @@ class Game:
                            PALETTE["ink_soft"])
                 yy += 19
 
-        # --- 右下：成就 ---
-        ay = r.bottom - 118
+        # --- 底部：成就（两列，显示全部）---
+        ay = r.bottom - 112
         divider(s, r.x + 26, ay - 10, r.right - 26)
         draw_mixed(s, "成就 Achievements", (r.x + 26, ay), 13,
                    PALETTE["ink_soft"], PALETTE["gold"])
         ay += 20
-        for i, a in enumerate(ACHIEVEMENTS[:4]):
+        ach_cols = 2
+        ach_col_w = (w - 52) // ach_cols
+        per_col = (len(ACHIEVEMENTS) + ach_cols - 1) // ach_cols
+        for i, a in enumerate(ACHIEVEMENTS):
+            col = i // per_col
+            row = i % per_col
+            ax = r.x + 26 + col * ach_col_w
+            ly = ay + row * 19
             got = a.key in self.achievements.unlocked
-            col = PALETTE["ink"] if got else PALETTE["paper_dim"]
+            tcol = PALETTE["ink"] if got else PALETTE["paper_dim"]
             # 用几何图形绘制星标，避免字体缺字形显示成方框
-            sx, sy = r.x + 34, ay + 3
+            sx, sy = ax + 4, ly + 3
             if got:
                 pygame.draw.circle(s, PALETTE["gold"], (sx + 5, sy + 5), 5)
                 pygame.draw.circle(s, shade(PALETTE["gold"], 1.25),
@@ -2260,10 +2372,9 @@ class Game:
             else:
                 pygame.draw.circle(s, PALETTE["paper_dim"], (sx + 5, sy + 5), 5,
                                    1)
-            draw_mixed(s, a.name_cn, (r.x + 48, ay), 12, col, PALETTE["gold"])
-            draw_mixed(s, a.name_en, (r.x + 168, ay + 2), 10,
+            draw_mixed(s, a.name_cn, (ax + 18, ly), 12, tcol, PALETTE["gold"])
+            draw_mixed(s, a.name_en, (ax + 18 + 66, ly + 2), 10,
                        PALETTE["ink_soft"], PALETTE["gold"])
-            ay += 19
 
         draw_mixed(s, "J / ESC 关闭 · J to close",
                    (r.centerx, r.bottom - 22), 11, PALETTE["ink_soft"],
@@ -2351,6 +2462,18 @@ class Game:
     def on_click(self, pos: Tuple[int, int]) -> None:
         """处理鼠标点击。"""
         mx, my = self._screen_to_logic(pos)
+
+        # 菜单项点击
+        if self.scene == Scene.TITLE:
+            if self.menu.hover >= 0:
+                self.menu.index = self.menu.hover
+                self.activate_menu(self.menu.activate())
+            return
+        if self.scene == Scene.PAUSED:
+            if self.pause_menu.hover >= 0:
+                self.pause_menu.index = self.pause_menu.hover
+                self.activate_menu(self.pause_menu.activate())
+            return
 
         # 小地图点击 → 快速移动 / 切场景
         if self.scene == Scene.PLAY:

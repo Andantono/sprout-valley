@@ -253,7 +253,7 @@ def main() -> int:
     check("存档文件生成", os.path.exists(path), path)
     p2 = Player(0, 0)
     c2 = Clock()
-    ok = load_game(p2, c2, g.worlds, slot=9)
+    ok, wk = load_game(p2, c2, g.worlds, slot=9)
     check("存档读取成功", ok)
     check("金币一致", p2.gold == p.gold, f"{p2.gold} vs {p.gold}")
     check("背包一致", p2.inventory == p.inventory)

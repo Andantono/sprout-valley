@@ -192,9 +192,10 @@ def main() -> int:
     from sprout.quests import QuestLog, Achievements
     from sprout.codex import Collection
     q2, a2, col2 = QuestLog(), Achievements(), Collection()
-    ok = load_game(p2, c2, g.worlds, slot=5, quests=q2,
-                   achievements=a2, collection=col2)
+    ok, wk = load_game(p2, c2, g.worlds, slot=5, quests=q2,
+                       achievements=a2, collection=col2)
     check("读档成功", ok)
+    check("读档返回地图 key", isinstance(wk, str) and wk != "", str(wk))
     check("金币一致", p2.gold == 54321, str(p2.gold))
     check("物品一致", p2.count("diamond") == 3)
     plot_after = (farm.plots[(20, 32)].tilled,

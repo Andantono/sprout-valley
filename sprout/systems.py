@@ -27,8 +27,10 @@ from .config import (
     SEASONS,
     SEASON_CN,
     TOOLS,
+    TIME_LINES,
     WEATHERS,
     WEATHER_CN,
+    WEATHER_LINES,
     day_phase,
 )
 from .entities import Player
@@ -352,26 +354,80 @@ class Social:
         self.speaker = ""
         self.speaker_en = ""
         self.portrait = ""
-        self.char_idx = 0
+        self.char_idx = 0        # 当前行索引
+        self.char_pos = 0        # 当前行已显示的字符数
         self.char_timer = 0.0
         self.choice: Optional[Tuple[str, str]] = None
         self.callback = None
+        # 对话子模式：talk（普通）/ choice（选项）/ gift（送礼）
+        self.mode = "talk"
+        self.npc_key = ""
+        self.gift_candidates: List[str] = []
+        self.gift_index = 0
+        self.choice_index = 0
+        # 最后一句说过的台词，进入选项/送礼界面时仍显示
+        self.last_line: Optional[DialogueLine] = None
 
-    def start(self, npc_key: str, player: Player, day: int) -> None:
+    def start(self, npc_key: str, player: Player, day: int,
+              weather: str = "clear", phase: str = "morning") -> None:
+        """开始一段对话。"""
         defn = next((d for d in NPC_DEFS if d.key == npc_key), None)
         if not defn:
             return
         pts = defn.lines
-        pick = random.choice(pts)
-        # 好感度高时解锁额外台词
-        if player.friendship.get(npc_key, 0) >= 200 and len(pts) > 2:
+        # 好感度越高，越可能说到特别的台词
+        fr = player.friendship.get(npc_key, 0)
+        if fr >= 200 and len(pts) > 2:
             pick = pts[2]
-        self.lines = [DialogueLine(defn.name_cn, defn.name_en, pick[0], pick[1])]
+        else:
+            pick = random.choice(pts)
+
+        lines = [DialogueLine(defn.name_cn, defn.name_en, pick[0], pick[1])]
+
+        # 30% 概率追加一句与天气或时段相关的话
+        extra = None
+        if random.random() < 0.30:
+            pool = (TIME_LINES.get(phase) or []) + (WEATHER_LINES.get(weather) or [])
+            if pool:
+                extra = random.choice(pool)
+        if extra:
+            lines.append(DialogueLine(defn.name_cn, defn.name_en,
+                                       extra[0], extra[1]))
+
+        self.lines = lines
         self.speaker = defn.name_cn
         self.speaker_en = defn.name_en
         self.portrait = npc_key
         self.char_idx = 0
+        self.char_pos = 0
         self.char_timer = 0.0
+        self.npc_key = npc_key
+
+    def open_gift_menu(self, player: Player) -> None:
+        """打开送礼界面（列出背包里可送出的物品）。"""
+        self.gift_candidates = [
+            k for k, n in player.inventory.items()
+            if n > 0 and ITEMS.get(k) and ITEMS[k].category in
+            ("crop", "forage", "food", "mineral", "fish", "misc")
+        ]
+        self.gift_index = 0
+        self.mode = "gift"
+
+    def open_choices(self) -> None:
+        """打开对话选项。"""
+        self.mode = "choice"
+
+    def deliver_gift(self, key: str, player: Player) -> str:
+        """送出选中的礼物，返回提示文本。"""
+        if not key:
+            return ""
+        item = ITEMS.get(key)
+        if not item:
+            return ""
+        player.remove_item(key, 1)
+        msg = self.gift_reaction(self.npc_key, key, player)
+        self.mode = "talk"
+        return msg
 
     def gift_reaction(self, npc_key: str, gift: str, player: Player) -> str:
         defn = next((d for d in NPC_DEFS if d.key == npc_key), None)
@@ -392,10 +448,12 @@ class Social:
         self.speaker_en = defn.name_en
         self.portrait = npc_key
         self.char_idx = 0
+        self.char_pos = 0
         self.char_timer = 0.0
         return msg[0]
 
     def update(self, dt: float) -> None:
+        """逐字显示当前行。char_idx = 行索引，char_pos = 已显示字符数。"""
         if not self.lines:
             return
         if self.char_idx >= len(self.lines):
@@ -404,8 +462,8 @@ class Social:
         self.char_timer += dt
         if self.char_timer > 0.035:
             self.char_timer = 0.0
-            if self.char_idx < len(cur.text) - 1:
-                self.char_idx += 1
+            if self.char_pos < len(cur.text) - 1:
+                self.char_pos += 1
 
     @property
     def active(self) -> bool:
@@ -413,33 +471,38 @@ class Social:
 
     @property
     def finished(self) -> bool:
+        """当前行是否已完整显示。"""
         if not self.lines:
             return True
         if self.char_idx >= len(self.lines):
             return True
         cur = self.lines[self.char_idx]
-        return self.char_idx >= len(cur.text) - 1
+        return self.char_pos >= len(cur.text) - 1
 
     def advance(self) -> bool:
-        """推进对话，返回是否结束。"""
+        """推进对话，返回是否结束。
+
+        * 当前行未显示完 → 立即显示完整该行
+        * 当前行已显示完 → 切到下一行；没有下一行则结束
+        """
         if not self.lines:
             return True
         if self.char_idx >= len(self.lines):
-            self.lines.pop(0)
-            if not self.lines:
-                return True
-            self.char_idx = 0
-            self.char_timer = 0.0
-            return False
+            self.char_idx = len(self.lines) - 1
         cur = self.lines[self.char_idx]
-        if self.char_idx < len(cur.text) - 1:
-            self.char_idx = len(cur.text) - 1
+        if self.char_pos < len(cur.text) - 1:
+            self.char_pos = len(cur.text) - 1
             return False
-        self.lines.pop(0)
+        # 本行结束 —— 记住它，切到下一行
+        self.last_line = cur
+        self.lines.pop(self.char_idx)
         if self.lines:
-            self.char_idx = 0
+            self.char_idx = min(self.char_idx, len(self.lines) - 1)
+            self.char_pos = 0
             self.char_timer = 0.0
             return False
+        self.char_idx = 0
+        self.char_pos = 0
         return True
 
 

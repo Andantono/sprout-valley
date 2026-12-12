@@ -520,14 +520,8 @@ class Game:
             return
 
         if self.scene == Scene.DIALOG:
-            if key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_ESCAPE):
-                if not self.social.advance():
-                    self.social.lines = []
-                elif getattr(self, "pending_quest", None):
-                    self.deliver_quest()
-                    self.social.lines = []
+            self.on_dialog_key(key)
             return
-
         if self.scene == Scene.QUESTS:
             if key in (pygame.K_ESCAPE, pygame.K_j):
                 self.scene = Scene.PLAY
@@ -705,6 +699,8 @@ class Game:
         p = self.player
         npc.talked_today = True
         self.collection.note_npc(npc.key)
+        self.social.npc_key = npc.key
+        self.social.mode = "talk"
 
         # 1. 是否有该 NPC 的任务可交付
         for q in self.quests.available_npc_quests(npc.key):
@@ -721,6 +717,7 @@ class Game:
                 self.social.speaker_en = npc.name_en
                 self.social.portrait = npc.key
                 self.social.char_idx = 0
+                self.social.char_pos = 0
                 self.social.char_timer = 0.0
                 self.pending_quest = q.key
                 self.scene = Scene.DIALOG
@@ -741,13 +738,15 @@ class Game:
             self.social.speaker_en = npc.name_en
             self.social.portrait = npc.key
             self.social.char_idx = 0
+            self.social.char_pos = 0
             self.social.char_timer = 0.0
             self.scene = Scene.DIALOG
             self.audio.play("dialog")
             return
 
         # 3. 普通对话
-        self.social.start(npc.key, p, self.clock_sys.day)
+        self.social.start(npc.key, p, self.clock_sys.day,
+                          self.clock_sys.weather, self.clock_sys.phase)
         self.social.portrait = npc.key
         self.scene = Scene.DIALOG
         self.audio.play("dialog")
@@ -781,6 +780,93 @@ class Game:
     # ------------------------------------------------------------------
     # 交互
     # ------------------------------------------------------------------
+    def on_dialog_key(self, key: int) -> None:
+        """对话界面的按键处理，按子模式分流。"""
+        soc = self.social
+
+        # --- 选项模式 ---
+        if soc.mode == "choice":
+            n = len(self.DIALOG_CHOICES)
+            if key in (pygame.K_UP, pygame.K_w):
+                soc.choice_index = (soc.choice_index - 1) % n
+            elif key in (pygame.K_DOWN, pygame.K_s):
+                soc.choice_index = (soc.choice_index + 1) % n
+            elif key in (pygame.K_RETURN, pygame.K_SPACE):
+                self.do_dialog_choice(self.DIALOG_CHOICES[soc.choice_index][2])
+            elif key == pygame.K_ESCAPE:
+                soc.mode = "talk"
+            return
+
+        # --- 送礼模式 ---
+        if soc.mode == "gift":
+            cand = soc.gift_candidates
+            if not cand:
+                if key in (pygame.K_ESCAPE, pygame.K_RETURN, pygame.K_SPACE):
+                    soc.mode = "talk"
+                return
+            if key in (pygame.K_UP, pygame.K_w):
+                soc.gift_index = (soc.gift_index - 1) % len(cand)
+            elif key in (pygame.K_DOWN, pygame.K_s):
+                soc.gift_index = (soc.gift_index + 1) % len(cand)
+            elif key in (pygame.K_RETURN, pygame.K_SPACE):
+                key_item = cand[soc.gift_index]
+                msg = soc.deliver_gift(key_item, self.player)
+                if msg:
+                    self.notify(msg, 2.4)
+                    self.audio.play("coin")
+            elif key == pygame.K_ESCAPE:
+                soc.mode = "talk"
+            return
+
+        # --- 普通对话 ---
+        if key in (pygame.K_RETURN, pygame.K_SPACE):
+            # advance() 返回 True 表示整段对话已结束
+            done = soc.advance()
+            if done:
+                # 整段结束 → 结算任务 / 打开选项
+                if getattr(self, "pending_quest", None):
+                    self.deliver_quest()
+                    soc.mode = "choice"
+                    soc.choice_index = 0
+                else:
+                    soc.open_choices()
+        elif key == pygame.K_ESCAPE:
+            if getattr(self, "pending_quest", None):
+                self.deliver_quest()
+            soc.lines = []
+            soc.mode = "talk"
+
+    def do_dialog_choice(self, action: str) -> None:
+        """执行对话选项。"""
+        soc = self.social
+        p = self.player
+        if action == "gift":
+            soc.open_gift_menu(p)
+            if not soc.gift_candidates:
+                soc.mode = "talk"
+                self.notify("背包里没有可以送的东西")
+            return
+        if action == "weather":
+            wname = WEATHER_CN.get(self.clock_sys.weather, "")
+            from .systems import DialogueLine
+            soc.lines = [DialogueLine(
+                soc.speaker, soc.speaker_en,
+                f"今天是{wname}。{self.clock_sys.date_text}。",
+                f"It's {wname}. {self.clock_sys.date_en}.")]
+            soc.char_idx = 0
+            soc.char_pos = 0
+            soc.char_timer = 0.0
+            soc.mode = "talk"
+            return
+        if action == "chat":
+            # 再聊一句
+            soc.start(soc.npc_key, p, self.clock_sys.day,
+                      self.clock_sys.weather, self.clock_sys.phase)
+            soc.mode = "talk"
+            return
+        # 告别
+        soc.lines = []
+        soc.mode = "talk"
     def facing_tile(self) -> Tuple[int, int]:
         p = self.player
         dx, dy = 0, 0
@@ -832,6 +918,7 @@ class Game:
                 self.social.speaker_en = "Shipping Bin"
                 self.social.portrait = "bin"
                 self.social.char_idx = 0
+                self.social.char_pos = 0
                 self.social.char_timer = 0.0
                 self.scene = Scene.DIALOG
                 self.audio.play("coin")
@@ -1488,13 +1575,28 @@ class Game:
             s.blit(glow, (0, 0))
 
     def draw_dialog(self, s: pygame.Surface) -> None:
-        """对话框：纸色面板 + 衬线中英混排 + 打字机效果。"""
-        r = pygame.Rect(40, BASE_H - 150, BASE_W - 80, 116)
+        """对话框：纸色面板 + 衬线中英混排 + 打字机效果。
+
+        面板高度随子模式变化：普通对话最矮，带选项/送礼列表时增高，
+        列表紧跟在对话文本下方。
+        """
+        soc = self.social
+        # 计算列表区高度
+        if soc.mode == "choice":
+            list_h = 18 + len(self.DIALOG_CHOICES) * 20 + 6
+        elif soc.mode == "gift":
+            n = min(5, max(1, len(soc.gift_candidates)))
+            list_h = 18 + n * 20 + 6
+        else:
+            list_h = 0
+
+        body_h = 116 + list_h
+        r = pygame.Rect(40, BASE_H - 40 - body_h, BASE_W - 80, body_h)
         panel(s, r, PALETTE["paper"], 246, PALETTE["ink"], 200,
               accent=PALETTE["gold"])
-        # 头像
-        name = self.social.speaker
-        name_en = self.social.speaker_en
+
+        name = soc.speaker
+        name_en = soc.speaker_en
         draw_mixed(s, name, (r.x + 22, r.y + 14), 17, PALETTE["ink"])
         nw = measure_mixed(name, 17)[0]
         draw_mixed(s, name_en.upper(), (r.x + 26 + nw, r.y + 20), 11,
@@ -1502,18 +1604,97 @@ class Game:
         pygame.draw.line(s, PALETTE["paper_dim"],
                          (r.x + 20, r.y + 44), (r.right - 20, r.y + 44), 1)
 
-        line = self.social.lines[0] if self.social.lines else None
+        line = soc.lines[0] if soc.lines else soc.last_line
         if line:
-            shown = line.text[:max(1, self.social.char_idx + 1)]
+            if soc.lines:
+                shown = line.text[:max(1, soc.char_pos + 1)]
+            else:
+                shown = line.text
             draw_mixed(s, shown, (r.x + 24, r.y + 56), 15, PALETTE["ink"])
             draw_mixed(s, line.text_en, (r.x + 24, r.y + 82), 11,
                        PALETTE["ink_soft"], PALETTE["gold"])
+
         # 继续提示
-        if self.social.finished:
+        if soc.finished and soc.mode == "talk":
             blink = (self.frame // 18) % 2 == 0
             if blink:
                 draw_mixed(s, "Enter 继续", (r.right - 24, r.bottom - 24), 11,
                            PALETTE["ink_soft"], PALETTE["gold"], align="right")
+
+        # 子列表
+        if soc.mode == "choice":
+            self.draw_dialog_choices(s, r, r.y + 108)
+        elif soc.mode == "gift":
+            self.draw_gift_list(s, r, r.y + 108)
+
+    DIALOG_CHOICES = [
+        ("聊聊", "Chat", "chat"),
+        ("送礼物", "Give gift", "gift"),
+        ("问天气", "Ask weather", "weather"),
+        ("告别", "Farewell", "bye"),
+    ]
+
+    def draw_dialog_choices(self, s: pygame.Surface, r: pygame.Rect,
+                            y: int) -> None:
+        """对话中的选项列表。"""
+        draw_mixed(s, "选择 · Choose", (r.x + 24, y), 11,
+                   PALETTE["ink_soft"], PALETTE["gold"])
+        y += 18
+        for i, (cn, en, _act) in enumerate(self.DIALOG_CHOICES):
+            cr = pygame.Rect(r.x + 24, y + i * 20, r.w - 48, 19)
+            sel = (i == self.social.choice_index)
+            if sel:
+                pygame.draw.rect(s, PALETTE["paper_warm"], cr)
+                pygame.draw.rect(s, PALETTE["gold"], cr, 1)
+                pygame.draw.rect(s, PALETTE["gold"], (cr.x + 3, cr.y + 4, 2, 11))
+            draw_mixed(s, cn, (cr.x + 14, cr.y + 1), 13, PALETTE["ink"])
+            nw = measure_mixed(cn, 13)[0]
+            draw_mixed(s, en, (cr.x + 20 + nw, cr.y + 4), 10,
+                       PALETTE["ink_soft"], PALETTE["gold"])
+
+    def draw_gift_list(self, s: pygame.Surface, r: pygame.Rect,
+                       y: int) -> None:
+        """送礼列表。"""
+        draw_mixed(s, "选择要送出的物品 · Pick a gift", (r.x + 24, y), 11,
+                   PALETTE["ink_soft"], PALETTE["gold"])
+        y += 18
+        cand = self.social.gift_candidates
+        if not cand:
+            draw_mixed(s, "背包里没有可以送的东西", (r.x + 32, y), 13,
+                       PALETTE["ink_soft"])
+            return
+        # 最多显示 5 项，支持滚动
+        per = 5
+        start = 0
+        if self.social.gift_index >= per:
+            start = (self.social.gift_index // per) * per
+        for i in range(start, min(len(cand), start + per)):
+            key = cand[i]
+            item = ITEMS.get(key)
+            if not item:
+                continue
+            cr = pygame.Rect(r.x + 24, y + (i - start) * 20, r.w - 48, 19)
+            sel = (i == self.social.gift_index)
+            if sel:
+                pygame.draw.rect(s, PALETTE["paper_warm"], cr)
+                pygame.draw.rect(s, PALETTE["gold"], cr, 1)
+            icon = CACHE.icons.get(key)
+            if icon:
+                s.blit(icon, (cr.x + 5, cr.y + 2))
+            draw_mixed(s, item.name_cn, (cr.x + 22, cr.y + 1), 13, PALETTE["ink"])
+            nw = measure_mixed(item.name_cn, 13)[0]
+            n = self.player.inventory.get(key, 0)
+            draw_mixed(s, f"×{n}", (cr.right - 10, cr.y + 1), 12,
+                       PALETTE["ink_soft"], align="right")
+            # 喜好标记
+            defn = next((d for d in NPC_DEFS if d.key == self.social.npc_key), None)
+            if defn:
+                if key in defn.loves:
+                    draw_mixed(s, "最爱", (cr.right - 44, cr.y + 2), 10,
+                               PALETTE["rose"], PALETTE["gold"], align="right")
+                elif key in defn.likes:
+                    draw_mixed(s, "喜欢", (cr.right - 44, cr.y + 2), 10,
+                               PALETTE["gold"], align="right")
 
     def draw_inventory(self, s: pygame.Surface) -> None:
         """背包界面：左背包、右信息，极简网格。"""

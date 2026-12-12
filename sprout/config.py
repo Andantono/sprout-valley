@@ -386,6 +386,11 @@ NPC_DEFS: List[NPCDef] = [
             ("今天的天气不错，适合在田里走走。", "Lovely weather, isn't it?"),
             ("我在研究这片土地的节律，土地会回应人的。", "I'm studying the rhythm of the land."),
             ("如果你愿意，我可以教你怎么让作物长得更好。", "I could teach you a thing or two about crops."),
+            ("刚下过雨的土地最软，也最容易翻。", "Soil after rain is softest — easiest to till."),
+            ("作物和人一样，需要被照顾，但更需要被等待。", "Crops need care. But mostly, they need patience."),
+            ("播种之前先想想，这块地适合什么。", "Before you sow, think about what suits this ground."),
+            ("你手上沾着泥，看起来像个农人了。", "You've soil on your hands. You look like a farmer now."),
+            ("山谷里的时间很慢，别急着赶路。", "Time moves slowly in the valley. Don't rush."),
         ],
     ),
     NPCDef(
@@ -399,6 +404,11 @@ NPC_DEFS: List[NPCDef] = [
             ("锄头要用得巧，不是用得勤。", "Use the hoe with wit, not with sweat."),
             ("石头下面也藏着答案。", "Answers hide beneath the stone."),
             ("你今天的锄头挥得比昨天利落。", "Your swing is cleaner than yesterday."),
+            ("累的时候就去干点别的，体力也会回。", "When you're tired, do something else. Rest comes back."),
+            ("我年轻时也想过离开这个山谷。", "I once thought about leaving this valley."),
+            ("后来发现，留下来的理由才刚开始冒出来。", "Then I found the reasons to stay started to appear."),
+            ("矿洞深处黑，可石头不会骗人。", "The mine is dark, but stone never lies."),
+            ("把工具磨好，就是给自己省力。", "Sharpen your tools. It saves your arms."),
         ],
     ),
     NPCDef(
@@ -412,6 +422,11 @@ NPC_DEFS: List[NPCDef] = [
             ("水面倒映的东西，有时候比真的更真。", "What's reflected can be truer than what's real."),
             ("我收集石头，你收集故事，各有所好。", "I collect stones. You collect stories."),
             ("夜里湖面最安静，适合思考。", "The lake is quietest at night."),
+            ("棱晶会折射光，普通的石头不会。", "Crystals bend the light. Ordinary stone doesn't."),
+            ("湖底有东西，我捡过很多年。", "There are things at the bottom. I've been picking for years."),
+            ("你看久了水，眼睛会休息。", "Look at the water long enough and your eyes rest."),
+            ("石头上的纹路，是它自己的年轮。", "The veins in stone are its own growth rings."),
+            ("有时候最好的线索，是最不起眼的那块。", "The best clue is often the plainest stone."),
         ],
     ),
     NPCDef(
@@ -425,6 +440,59 @@ NPC_DEFS: List[NPCDef] = [
             ("今天也要记得喝水！", "Remember to drink water today!"),
             ("我在数云朵，一共有三朵。", "I counted the clouds. There are three."),
             ("你送我的东西，我都会好好留着。", "I keep everything you give me."),
+            ("你知道吗，蒲公英的种子会飞很远。", "Did you know dandelion seeds travel far?"),
+            ("我把贝壳藏在石头底下了。", "I hid a shell under a stone."),
+            ("下雨天最适合找蘑菇！", "Rainy days are best for finding mushrooms!"),
+            ("河水看起来凉，其实泡着脚很舒服。", "The river looks cold, but your feet feel nice in it."),
+            ("长大是慢慢发生的，不用着急。", "Growing takes a long time. There's no hurry."),
         ],
     ),
 ]
+
+# 依据天气给出的通用观察（随机插入对话）
+WEATHER_LINES: Dict[str, List[Tuple[str, str]]] = {
+    "clear": [
+        ("今天云很少，很适合干活。", "Few clouds today. Good day for work."),
+        ("这种天气最适合下田。", "This is exactly the weather for the fields."),
+    ],
+    "cloudy": [
+        ("云把太阳挡住了，正午也不晒。", "The clouds keep the noon sun off."),
+        ("阴天看东西都温柔一点。", "Everything looks gentler under clouds."),
+    ],
+    "rain": [
+        ("雨滴落在土上，是最自然的声音。", "Rain on soil is the most natural sound."),
+        ("雨天记得带把伞，别感冒。", "Take an umbrella today. Don't catch cold."),
+    ],
+    "storm": [
+        ("打雷的时候，矿石会发出回声。", "Thunder echoes off the ore."),
+        ("这种天最好待在屋里。", "Best to stay indoors in weather like this."),
+    ],
+    "snow": [
+        ("雪把山谷盖住了，像换了一层。", "Snow covers the valley, like a new sheet."),
+        ("雪天柴火消耗得特别快。", "Firewood burns fast in the snow."),
+    ],
+    "wind": [
+        ("风从山口那边来，今天不太适合钓鱼。", "Wind from the pass. Not a good day to fish."),
+        ("风把叶子吹得满天跑。", "The wind is chasing the leaves."),
+    ],
+}
+
+# 依据时段的问候
+TIME_LINES: Dict[str, List[Tuple[str, str]]] = {
+    "morning": [
+        ("早啊，今天起得挺早。", "Morning! You're up early today."),
+        ("清晨的地最安静。", "The fields are quietest at dawn."),
+    ],
+    "afternoon": [
+        ("下午好，我正打算歇一会儿。", "Good afternoon. I was about to rest."),
+        ("这个点的阳光有点晃眼。", "The sun's a bit harsh at this hour."),
+    ],
+    "evening": [
+        ("傍晚了，今天的活儿差不多了吧？", "Evening. You've done enough for today, I'd say."),
+        ("黄昏的云是紫色的。", "The clouds turn violet at dusk."),
+    ],
+    "night": [
+        ("这么晚了，还没睡？", "It's late. Still awake?"),
+        ("夜里山谷的声音和白天不一样。", "The valley sounds different at night."),
+    ],
+}

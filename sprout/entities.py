@@ -249,6 +249,7 @@ class NPC(Entity):
         self.defn = defn
         self.key = defn.key
         self.name = defn.name_cn
+        self.name_cn = defn.name_cn      # 别名，与 NPCDef 字段名一致
         self.name_en = defn.name_en
         self.palette = defn.palette
         self.target: Optional[Tuple[float, float]] = None

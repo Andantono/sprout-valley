@@ -186,9 +186,12 @@ def main() -> int:
     check("对话启动", social.active)
     for _ in range(500):
         social.update(0.05)
-    check("文字逐字显示", social.char_idx > 0)
+    check("文字逐字显示", social.char_pos > 0,
+          f"char_pos={social.char_pos}")
+    check("文本播完后 finished", social.finished)
     while not social.advance():
         pass
+    check("对话结束后保留最后一句", social.last_line is not None)
     check("对话可结束", not social.active)
     before_f = p.friendship.get("mira", 0)
     social.gift_reaction("mira", "coffee", p)
@@ -198,6 +201,22 @@ def main() -> int:
     social.gift_reaction("mira", "legend", p)
     check("喜爱礼物提升更多", p.friendship.get("mira", 0) - before_f > 100,
           f"+{p.friendship.get('mira', 0) - before_f}")
+
+    section("11b. 对话选项与送礼")
+    social2 = Social()
+    social2.start("mira", p, 1, "rain", "evening")
+    check("对话有台词", len(social2.lines) > 0)
+    social2.npc_key = "mira"
+    p.add_item("bread", 1)
+    social2.open_gift_menu(p)
+    check("送礼列表可用", "bread" in social2.gift_candidates,
+          str(social2.gift_candidates))
+    before_g = p.friendship.get("mira", 0)
+    social2.gift_index = social2.gift_candidates.index("bread")
+    social2.deliver_gift("bread", p)
+    check("送礼提升好感", p.friendship.get("mira", 0) > before_g,
+          f"{before_g} → {p.friendship.get('mira', 0)}")
+    check("送礼消耗物品", p.count("bread") == 0)
 
     section("12. 昼夜与季节")
     c = Clock()

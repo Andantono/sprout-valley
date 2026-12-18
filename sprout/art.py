@@ -623,8 +623,64 @@ def make_crop_icon(crop: str) -> pygame.Surface:
     return s
 
 
+# --------------------------------------------------------------------------
+# 装备图标
+# --------------------------------------------------------------------------
+# 每件装备按所属槽位画一个简化的剪影，配上等级色
+GEAR_ICON_COLORS = {
+    "straw_hat": ((214, 190, 128), "hat"),
+    "wide_hat": ((196, 172, 116), "hat"),
+    "miner_helm": ((168, 178, 190), "hat"),
+    "linen_shirt": ((206, 196, 174), "shirt"),
+    "hunter_coat": ((132, 118, 92), "shirt"),
+    "cloth_pants": ((162, 150, 132), "pants"),
+    "sturdy_boots": ((126, 100, 74), "boots"),
+    "straw_sandals": ((196, 176, 132), "boots"),
+    "rope_belt": ((198, 176, 128), "trinket"),
+    "copper_ring": ((206, 126, 74), "trinket"),
+    "iron_bracer": ((150, 148, 156), "trinket"),
+    "gem_pendant": ((150, 116, 186), "trinket"),
+}
+
+
+def _draw_gear_icon(s: pygame.Surface, kind: str) -> None:
+    """在 16×16 的图标表面上画一件装备。"""
+    base, slot = GEAR_ICON_COLORS[kind]
+    dark = shade(base, 0.72)
+    light = shade(base, 1.22)
+    if slot == "hat":
+        # 帽檐 + 帽冠
+        pygame.draw.polygon(s, base, [(8, 3), (12, 8), (4, 8)])
+        rect(s, 2, 8, 12, 2, dark)
+        px(s, 8, 4, light)
+    elif slot == "shirt":
+        # 衣身 + 两只袖子
+        pygame.draw.polygon(s, base, [(5, 4), (11, 4), (12, 13), (4, 13)])
+        pygame.draw.polygon(s, dark, [(2, 6), (5, 5), (5, 8), (2, 9)])
+        pygame.draw.polygon(s, dark, [(11, 5), (14, 6), (14, 9), (11, 8)])
+        rect(s, 4, 13, 8, 1, dark)
+    elif slot == "pants":
+        rect(s, 4, 3, 8, 4, base)
+        rect(s, 4, 7, 3, 6, base)
+        rect(s, 9, 7, 3, 6, base)
+        rect(s, 4, 12, 3, 1, dark)
+        rect(s, 9, 12, 3, 1, dark)
+        rect(s, 4, 3, 8, 1, light)
+    elif slot == "boots":
+        # 靴筒 + 鞋底
+        rect(s, 5, 4, 4, 6, base)
+        pygame.draw.polygon(s, base, [(5, 10), (9, 10), (12, 12), (5, 12)])
+        rect(s, 5, 12, 7, 1, dark)
+        px(s, 6, 5, light)
+    else:
+        # 饰品：小坠子 + 环
+        ellipse(s, 8, 6, 3, 3, base)
+        ellipse(s, 7, 5, 1, 1, light)
+        rect(s, 7, 9, 2, 3, dark)
+
+
 def make_item_icon(kind: str, seed: int = 0) -> pygame.Surface:
-    """通用物品图标：矿物 / 采集物 / 鱼 / 食物 / 建材。"""
+    """通用物品图标：矿物 / 采集物 / 鱼 / 食物 / 建材 / 装备。"""
     s = new_surface(TILE, TILE)
 
     if kind == "coal":
@@ -752,6 +808,22 @@ def make_item_icon(kind: str, seed: int = 0) -> pygame.Surface:
         ellipse(s, 8, 9, 3.5, 4.5, (206, 168, 96))
         ellipse(s, 7, 7, 1.5, 2, (238, 208, 140))
         px(s, 8, 4, PALETTE["leaf_dark"])
+    elif kind == "sapling":
+        # 树苗：小苗 + 土堆
+        ellipse(s, 8, 13, 5, 2, PALETTE["soil"])
+        rect(s, 7, 6, 2, 7, PALETTE["leaf_dark"])
+        ellipse(s, 4, 7, 3, 2, PALETTE["leaf"])
+        ellipse(s, 11, 5, 3, 2.4, PALETTE["leaf"])
+        px(s, 5, 6, PALETTE["leaf_pale"])
+    elif kind == "fiber":
+        # 纤维：一小束草绳
+        for i in range(4):
+            x = 4 + i * 2
+            rect(s, x, 6 + (i % 2), 1, 8, (198, 176, 124))
+        rect(s, 3, 9, 10, 2, PALETTE["wood_dark"])
+        px(s, 5, 5, (222, 206, 160))
+    elif kind in GEAR_ICON_COLORS:
+        _draw_gear_icon(s, kind)
     else:
         spec = {
             "wild_horseyhair": ((122, 168, 96), "grass"),
@@ -903,6 +975,172 @@ def make_weed(seed: int) -> pygame.Surface:
     return s
 
 
+# --------------------------------------------------------------------------
+# 自然地貌：树桩 / 树苗 / 野花 / 倒木 / 芦苇 / 蘑菇 / 睡莲 / 巨石 / 蕨
+# --------------------------------------------------------------------------
+def make_stump(seed: int) -> pygame.Surface:
+    """被砍倒后留下的树桩（带年轮）。"""
+    rng = random.Random(seed)
+    s = new_surface(20, 14)
+    wood = PALETTE["wood"]
+    wood_d = PALETTE["wood_dark"]
+    # 树桩主体（上宽下窄）
+    pygame.draw.polygon(s, wood, [(3, 4), (16, 4), (14, 13), (5, 13)])
+    pygame.draw.polygon(s, wood_d, [(10, 4), (16, 4), (14, 13), (10, 13)])
+    # 顶部年轮
+    ellipse(s, 9, 4, 6, 2, shade(wood, 1.18))
+    ellipse(s, 9, 4, 4, 1, shade(wood, 1.32))
+    ellipse(s, 9, 4, 2, 1, shade(wood, 1.45))
+    # 树皮纹
+    for _ in range(4):
+        px(s, rng.randrange(5, 14), rng.randrange(6, 12), shade(wood_d, 0.85))
+    outline(s)
+    return s
+
+
+def make_sapling(stage: int) -> pygame.Surface:
+    """树苗：0 芽 / 1 小苗 / 2 幼树。"""
+    s = new_surface(16, 22)
+    stem = PALETTE["leaf_dark"]
+    if stage <= 0:
+        # 刚冒芽：一小段茎 + 两片子叶
+        rect(s, 7, 16, 2, 5, stem)
+        ellipse(s, 5, 15, 3, 2, PALETTE["leaf_pale"])
+        ellipse(s, 10, 15, 3, 2, PALETTE["leaf_pale"])
+        px(s, 7, 15, PALETTE["leaf"])
+    elif stage == 1:
+        # 小苗：更高的茎 + 一对小叶
+        rect(s, 7, 10, 2, 11, stem)
+        ellipse(s, 4, 10, 4, 2, PALETTE["leaf"])
+        ellipse(s, 11, 8, 4, 3, PALETTE["leaf"])
+        ellipse(s, 5, 9, 2, 1, PALETTE["leaf_pale"])
+    else:
+        # 幼树：小树干 + 三团树冠
+        rect(s, 7, 12, 3, 9, PALETTE["wood"])
+        rect(s, 7, 12, 1, 9, shade(PALETTE["wood"], 1.15))
+        ellipse(s, 8, 7, 6, 5, PALETTE["leaf"])
+        ellipse(s, 4, 10, 4, 3, PALETTE["leaf"])
+        ellipse(s, 12, 10, 4, 3, PALETTE["leaf_dark"])
+        ellipse(s, 6, 5, 3, 2, PALETTE["leaf_pale"])
+    outline(s)
+    return s
+
+
+def make_flower(seed: int) -> pygame.Surface:
+    """野花：细茎 + 花瓣，颜色随机。"""
+    rng = random.Random(seed)
+    s = new_surface(12, 14)
+    colors = [PALETTE["rose"], PALETTE["gold"], PALETTE["violet"],
+              (226, 226, 240), (238, 168, 196)]
+    c = colors[rng.randrange(len(colors))]
+    rect(s, 5, 8, 1, 5, PALETTE["leaf_dark"])
+    # 花瓣
+    for dx, dy in ((0, -2), (-2, 0), (2, 0), (0, 2)):
+        ellipse(s, 5 + dx * 0.7, 7 + dy * 0.7, 1.6, 1.6, c)
+    ellipse(s, 5, 7, 1.2, 1.2, PALETTE["gold"])
+    # 一片叶子
+    ellipse(s, 7, 10, 2, 1, PALETTE["leaf"])
+    outline(s)
+    return s
+
+
+def make_log(seed: int) -> pygame.Surface:
+    """倒木：横躺的树干，带年轮断面与苔藓。"""
+    rng = random.Random(seed)
+    s = new_surface(30, 14)
+    wood = PALETTE["wood"]
+    wood_d = PALETTE["wood_dark"]
+    pygame.draw.polygon(s, wood, [(2, 4), (27, 3), (27, 10), (2, 11)])
+    pygame.draw.polygon(s, wood_d, [(2, 8), (27, 7), (27, 10), (2, 11)])
+    # 断面年轮
+    ellipse(s, 3, 7, 2, 3, shade(wood, 1.2))
+    ellipse(s, 3, 7, 1, 1, shade(wood, 1.4))
+    # 苔藓
+    for _ in range(6):
+        px(s, rng.randrange(5, 26), rng.randrange(3, 6), PALETTE["leaf_dark"])
+    outline(s)
+    return s
+
+
+def make_reed(seed: int) -> pygame.Surface:
+    """水边芦苇。"""
+    rng = random.Random(seed)
+    s = new_surface(14, 24)
+    for i in range(4):
+        x = 3 + i * 2
+        h = 10 + rng.randrange(8)
+        rect(s, x, 22 - h, 1, h, PALETTE["leaf_dark"])
+        px(s, x, 21 - h, PALETTE["leaf_pale"])
+        # 芦花
+        ellipse(s, x, 21 - h, 1, 2, PALETTE["paper_dim"])
+    outline(s)
+    return s
+
+
+def make_mushroom(seed: int) -> pygame.Surface:
+    """林下蘑菇：一大一小。"""
+    rng = random.Random(seed)
+    s = new_surface(16, 14)
+    cap = PALETTE["rose"] if rng.random() < 0.5 else (198, 138, 96)
+    stem = PALETTE["paper_warm"]
+    rect(s, 7, 9, 2, 4, stem)
+    ellipse(s, 8, 9, 4, 3, cap)
+    ellipse(s, 6, 8, 1, 1, shade(cap, 1.3))
+    # 小蘑菇
+    rect(s, 12, 11, 1, 2, stem)
+    ellipse(s, 12, 11, 2, 1.5, cap)
+    outline(s)
+    return s
+
+
+def make_lily(seed: int) -> pygame.Surface:
+    """睡莲：浮在水面上的一朵花与圆叶。"""
+    rng = random.Random(seed)
+    s = new_surface(16, 12)
+    ellipse(s, 6, 7, 5, 3, PALETTE["leaf_dark"])
+    ellipse(s, 12, 8, 3, 2, PALETTE["leaf"])
+    # 花
+    c = PALETTE["rose"] if rng.random() < 0.6 else PALETTE["gold"]
+    for dx, dy in ((0, -1), (-2, 0), (2, 0), (0, 1)):
+        ellipse(s, 8 + dx, 5 + dy, 1.5, 1.5, c)
+    ellipse(s, 8, 5, 1, 1, PALETTE["gold"])
+    outline(s)
+    return s
+
+
+def make_boulder(seed: int) -> pygame.Surface:
+    """巨石：比普通石头大，带苔藓。"""
+    rng = random.Random(seed)
+    s = new_surface(38, 30)
+    base = shade(PALETTE["stone"], 0.92)
+    pygame.draw.polygon(s, base, [(3, 28), (6, 12), (16, 3), (29, 8),
+                                  (35, 20), (33, 28)])
+    pygame.draw.polygon(s, shade(base, 0.76),
+                        [(16, 3), (29, 8), (35, 20), (33, 28), (20, 28)])
+    for _ in range(9):
+        px(s, rng.randrange(6, 33), rng.randrange(6, 27), shade(base, 1.14))
+    # 苔藓
+    for _ in range(7):
+        px(s, rng.randrange(5, 30), rng.randrange(5, 14), PALETTE["leaf_dark"])
+    outline(s)
+    return s
+
+
+def make_fern(seed: int) -> pygame.Surface:
+    """蕨类：低矮的羽状叶丛。"""
+    rng = random.Random(seed)
+    s = new_surface(18, 14)
+    for i in range(5):
+        x = 3 + i * 3
+        h = 6 + rng.randrange(5)
+        rect(s, x, 13 - h, 1, h, PALETTE["leaf_dark"])
+        for k in range(0, h, 2):
+            px(s, x - 1, 13 - h + k, PALETTE["leaf"])
+            px(s, x + 1, 13 - h + k + 1, PALETTE["leaf"])
+    outline(s)
+    return s
+
+
 def make_building(w: int, h: int, roof: Color, wall: Color,
                   win: bool = True) -> pygame.Surface:
     """建筑：屋顶 + 墙 + 门窗，用于 2.5D 场景。"""
@@ -1040,6 +1278,35 @@ def make_sparkle() -> pygame.Surface:
     return s
 
 
+# --------------------------------------------------------------------------
+# 落地阴影
+# --------------------------------------------------------------------------
+# 阴影是静态的，可以直接烘焙进地面大图 —— 每帧少画一次 blit。
+# 地图上上千个树丛时，这一项能省下可观的帧时间。
+_SHADOW_CACHE: Dict[int, pygame.Surface] = {}
+
+
+def ground_shadow(width: int) -> pygame.Surface:
+    """按宽度缓存的落地阴影（椭圆，柔边）。"""
+    key = max(10, width // 2)
+    sh = _SHADOW_CACHE.get(key)
+    if sh is None:
+        w = key
+        sh = pygame.Surface((w, 7), pygame.SRCALPHA)
+        # 柔边椭圆：分两层叠加，中间实、边缘淡
+        pygame.draw.ellipse(sh, (18, 16, 26, 42),
+                            pygame.Rect(0, 1, w, 5))
+        pygame.draw.ellipse(sh, (18, 16, 26, 34),
+                            pygame.Rect(2, 2, max(1, w - 4), 3))
+        _SHADOW_CACHE[key] = sh
+    return sh
+
+
+# 会产生落地阴影的物件种类
+SHADOW_KINDS = {"tree", "fruit_tree", "pine", "house", "shop", "bush",
+                "boulder", "stump", "sapling", "log"}
+
+
 def make_raindrop() -> pygame.Surface:
     s = new_surface(2, 8)
     rect(s, 0, 0, 1, 8, (176, 200, 218))
@@ -1166,6 +1433,18 @@ class AssetCache:
         self.props["bush"] = [make_bush(30), make_bush(31)]
         self.props["bush_berry"] = [make_bush(32, True)]
         self.props["weed"] = [make_weed(40), make_weed(41), make_weed(42)]
+        # -- 自然地貌 --
+        self.props["stump"] = [make_stump(50)]
+        self.props["sapling"] = [make_sapling(0), make_sapling(1),
+                                 make_sapling(2)]
+        self.props["flower"] = [make_flower(51), make_flower(52),
+                                make_flower(53), make_flower(54)]
+        self.props["log"] = [make_log(55), make_log(56)]
+        self.props["reed"] = [make_reed(57), make_reed(58)]
+        self.props["mushroom"] = [make_mushroom(59), make_mushroom(60)]
+        self.props["lily"] = [make_lily(61), make_lily(62)]
+        self.props["boulder"] = [make_boulder(63), make_boulder(64)]
+        self.props["fern"] = [make_fern(65), make_fern(66)]
         self.props["fence"] = [make_fence()]
         self.props["chest"] = [make_chest(False), make_chest(True)]
         self.props["bin"] = [make_shipping_bin()]

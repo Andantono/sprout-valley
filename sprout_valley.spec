@@ -48,6 +48,7 @@ a = Analysis(
         'sprout.combat',
         'sprout.config',
         'sprout.entities',
+        'sprout.equipment',
         'sprout.game',
         'sprout.lighting',
         'sprout.minimap',

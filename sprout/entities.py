@@ -113,20 +113,27 @@ class Entity:
 
     def _can_stand(self, x: float, y: float, world: World) -> bool:
         r = pygame.Rect(int(x) - 5, int(y) - 6, 10, 7)
+        # 只检查角色覆盖到的（最多 4 个）格子。
+        # 早期版本会遍历整张地图的所有物件，地图一扩大就变成 O(n²)。
         for ty in (r.top // TILE, (r.bottom - 1) // TILE):
             for tx in (r.left // TILE, (r.right - 1) // TILE):
                 if not world.walkable(tx, ty):
                     return False
-        # 物件碰撞
-        for o in world.objects:
-            if not o.solid:
-                continue
-            if o.kind in ("tree", "rock", "rock_coal", "rock_copper", "rock_iron",
-                          "rock_gold", "rock_quartz", "rock_amethyst", "rock_topaz",
-                          "rock_emerald", "rock_diamond", "house", "shop", "fence"):
-                ob = pygame.Rect(o.x * TILE + 2, o.y * TILE + 2, TILE - 4, TILE - 4)
-                if r.colliderect(ob):
-                    return False
+        # 物件碰撞：只看这几格里的物件
+        for ty in (r.top // TILE, (r.bottom - 1) // TILE):
+            for tx in (r.left // TILE, (r.right - 1) // TILE):
+                for o in world.objects_at(tx, ty):
+                    if not o.solid:
+                        continue
+                    if o.kind in ("tree", "rock", "rock_coal", "rock_copper",
+                                  "rock_iron", "rock_gold", "rock_quartz",
+                                  "rock_amethyst", "rock_topaz",
+                                  "rock_emerald", "rock_diamond", "house",
+                                  "shop", "fence", "boulder", "sapling"):
+                        ob = pygame.Rect(o.x * TILE + 2, o.y * TILE + 2,
+                                         TILE - 4, TILE - 4)
+                        if r.colliderect(ob):
+                            return False
         return True
 
 
@@ -176,6 +183,77 @@ class Player(Entity):
         # 移动速度（像素/秒），由 Game 每帧按加速度平滑逼近目标值
         self.vx = 0.0
         self.vy = 0.0
+        # --- 装备 ---
+        self.equipment: Dict[str, str] = {}      # 槽位 -> 装备 key
+        self.gear_stats: Dict[str, int] = {}      # 装备属性加总
+        self.base_max_energy = 100
+        self.base_max_hp = 100
+        self.base_speed = 60.0
+        self.palette = {
+            "hair": (72, 52, 44), "skin": (240, 206, 178),
+            "top": (108, 138, 156), "bottom": (74, 68, 82),
+        }
+
+    # ---- 装备 ----
+    def equip(self, gear_key: str) -> str:
+        """穿上装备。返回被替换下来的装备 key（没有则空串）。
+
+        装备从背包里取出；同槽位的旧装备会退回背包。
+        """
+        from .equipment import GEAR
+        g = GEAR.get(gear_key)
+        if not g:
+            return ""
+        if self.inventory.get(gear_key, 0) <= 0:
+            return ""
+        self.remove_item(gear_key, 1)
+        old = self.equipment.get(g.slot, "")
+        if old:
+            self.add_item(old, 1)
+        self.equipment[g.slot] = gear_key
+        self.recalc_stats()
+        return old
+
+    def unequip(self, slot: str) -> str:
+        """脱下某个槽位的装备，返回装备 key（没有则空串）。"""
+        key = self.equipment.pop(slot, "")
+        if key:
+            self.add_item(key, 1)
+            self.recalc_stats()
+        return key
+
+    def recalc_stats(self) -> None:
+        """按当前装备重算属性。"""
+        from .equipment import total_stats
+        self.gear_stats = total_stats(self.equipment.values())
+        st = self.gear_stats
+        # 体力 / 生命上限变化时，当前值同步跟上
+        prev_max_e = self.max_energy
+        prev_max_h = self.max_hp
+        self.max_energy = self.base_max_energy + st.get("energy", 0)
+        self.max_hp = self.base_max_hp + st.get("hp", 0)
+        if self.max_energy != prev_max_e:
+            self.energy = min(self.max_energy, self.energy)
+        if self.max_hp != prev_max_h:
+            self.hp = min(self.max_hp, self.hp)
+        self.speed = self.base_speed * (1.0 + st.get("move", 0) / 100.0)
+
+    def tool_power(self) -> int:
+        """工具效率加成（砍树 / 挖矿一次多削一点）。"""
+        return self.gear_stats.get("power", 0)
+
+    def attack_bonus(self) -> int:
+        return self.gear_stats.get("atk", 0)
+
+    def fishing_bonus(self) -> int:
+        """钓鱼速度加成（百分比）。"""
+        return self.gear_stats.get("fish", 0)
+
+    def equipped_list(self):
+        """当前穿戴的装备列表（按槽位顺序）。"""
+        return [(slot, self.equipment[slot])
+                for slot in ("hat", "shirt", "pants", "boots", "trinket")
+                if slot in self.equipment]
         self.palette = {
             "hair": (72, 52, 44), "skin": (240, 206, 178),
             "top": (108, 138, 156), "bottom": (74, 68, 82),

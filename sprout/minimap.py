@@ -28,7 +28,9 @@ class Minimap:
         self._last_x = 0
         self._last_y = 0
         # 地形缓存：(地图, 格尺寸, 已探索数) -> Surface
-        self._terrain_cache: Dict[Tuple[str, int, int], pygame.Surface] = {}
+        self._terrain_cache: Dict[Tuple[str, int], pygame.Surface] = {}
+        # 每个缓存版本里「已点亮」的格子集合（用于增量更新）
+        self._terrain_seen: Dict[Tuple[str, int], Set[Tuple[int, int]]] = {}
 
     def mark_explored(self, key: str, x: int, y: int) -> None:
         self.explored.setdefault(key, set()).add((x, y))
@@ -112,41 +114,59 @@ class Minimap:
     # ------------------------------------------------------------------
     def _get_terrain_cache(self, world: World, world_key: str,
                            seen: Set[Tuple[int, int]], cell: int) -> pygame.Surface:
-        """取小地图的地形缓存。
+        """取小地图的地形缓存（增量更新）。
 
-        地形本身是静态的，只有「已探索范围」会随玩家移动增长，
-        因此用已探索格数作为版本号：数量变化时重建缓存。
+        地形本身是静态的，只有「已探索范围」会随玩家移动增长。
+        早期版本把已探索格数放进缓存键，玩家每走到一个新格子
+        就会把整张图重建一遍 —— 地图放大后每帧要重画上万格。
+        现在改成：地形图只建一次，之后只补画新探索的那几格。
         """
-        key = (world_key, cell, len(seen))
-        cached = self._terrain_cache.get(key)
-        if cached is not None:
-            return cached
+        key = (world_key, cell)
+        surf = self._terrain_cache.get(key)
+        if surf is None:
+            surf = self._build_terrain(world, cell)
+            self._terrain_cache[key] = surf
+            self._terrain_seen[key] = set()
+        # 增量：把新探索的格子改成亮色
+        drawn = self._terrain_seen.setdefault(key, set())
+        new_cells = seen - drawn
+        if new_cells:
+            for (tx, ty) in new_cells:
+                if not (0 <= tx < world.w and 0 <= ty < world.h):
+                    continue
+                c = self._terrain_color(world, tx, ty)
+                surf.fill(c, (tx * cell, ty * cell, cell, cell))
+            drawn |= new_cells
+        return surf
 
+    def _terrain_color(self, world: World, tx: int, ty: int):
+        """某一格在「已探索」状态下的颜色。"""
+        t = world.tile(tx, ty)
+        if t == int(Tile.WATER):
+            return (108, 142, 168)
+        if t in (int(Tile.CAVE), int(Tile.CAVE_WALL)):
+            return (86, 82, 100)
+        if t == int(Tile.FLOOR):
+            return (196, 176, 150)
+        if t == int(Tile.PATH):
+            return (196, 176, 148)
+        if t in (int(Tile.FARMLAND), int(Tile.FARMLAND_WET)):
+            return (150, 110, 78)
+        if t == int(Tile.STONE):
+            return (168, 164, 158)
+        if t == int(Tile.WALL):
+            return (120, 96, 78)
+        return (176, 196, 168)
+
+    def _build_terrain(self, world: World, cell: int) -> pygame.Surface:
+        """首次构建整张地形图（全部按未探索的暗色绘制）。"""
         mw = world.w * cell
         mh = world.h * cell
         surf = pygame.Surface((mw, mh))
         for ty in range(world.h):
             for tx in range(world.w):
-                t = world.tile(tx, ty)
-                if t == int(Tile.WATER):
-                    c = (108, 142, 168)
-                elif t in (int(Tile.CAVE), int(Tile.CAVE_WALL)):
-                    c = (86, 82, 100)
-                elif t == int(Tile.FLOOR):
-                    c = (196, 176, 150)
-                elif t == int(Tile.PATH):
-                    c = (196, 176, 148)
-                elif t in (int(Tile.FARMLAND), int(Tile.FARMLAND_WET)):
-                    c = (150, 110, 78)
-                elif t == int(Tile.STONE):
-                    c = (168, 164, 158)
-                elif t == int(Tile.WALL):
-                    c = (120, 96, 78)
-                else:
-                    c = (176, 196, 168)
-                # 未探索区域压暗
-                if (tx, ty) not in seen:
-                    c = tuple(int(v * 0.42) for v in c)
+                c = self._terrain_color(world, tx, ty)
+                c = tuple(int(v * 0.42) for v in c)     # 未探索压暗
                 surf.fill(c, (tx * cell, ty * cell, cell, cell))
 
         # 建筑 / 重要标记
@@ -157,11 +177,6 @@ class Minimap:
             elif o.kind == "bin":
                 surf.fill((226, 186, 96), (o.x * cell, o.y * cell,
                                            cell, cell))
-
-        # 只保留最近几个版本，避免内存增长
-        if len(self._terrain_cache) > 4:
-            self._terrain_cache.pop(next(iter(self._terrain_cache)))
-        self._terrain_cache[key] = surf
         return surf
 
     # ------------------------------------------------------------------

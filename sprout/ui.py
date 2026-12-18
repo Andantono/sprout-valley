@@ -542,6 +542,52 @@ class HUD:
             draw_mixed(surf, str(i + 1), (r.x + 3, r.y + 2), 9,
                        PALETTE["ink_soft"], align="left")
 
+        # ---- 快捷栏左侧：已装备一览 ----
+        self.draw_gear_strip(surf, player, view_w, view_h)
+
+    def draw_gear_strip(self, surf: pygame.Surface, player,
+                        view_w: int, view_h: int) -> None:
+        """快捷栏左侧的装备小条：显示当前穿戴与属性加成。"""
+        eq = getattr(player, "equipment", None)
+        if not eq:
+            return
+        from .equipment import GEAR, SLOTS
+        items = [(slot, eq[slot]) for slot in SLOTS if slot in eq]
+        if not items:
+            return
+        slot = 26
+        gap = 3
+        x0 = view_w // 2 - (10 * 32 + 9 * 4) // 2 - len(items) * (slot + gap) - 10
+        y0 = view_h - 38
+        for i, (_sl, key) in enumerate(items):
+            r = pygame.Rect(x0 + i * (slot + gap), y0, slot, slot)
+            panel(surf, r, PALETTE["paper"], 210, PALETTE["ink"], 110,
+                  radius=2, shadow=False)
+            icon = self.icons.get(key)
+            if icon:
+                surf.blit(icon, (r.centerx - icon.get_width() // 2,
+                                 r.centery - icon.get_height() // 2))
+        # 属性加成摘要
+        st = getattr(player, "gear_stats", None)
+        if st:
+            bits = []
+            if st.get("move"):
+                bits.append(f"移 {st['move']}%")
+            if st.get("energy"):
+                bits.append(f"力 {st['energy']}")
+            if st.get("hp"):
+                bits.append(f"血 {st['hp']}")
+            if st.get("power"):
+                bits.append(f"工 {st['power']}")
+            if st.get("atk"):
+                bits.append(f"攻 {st['atk']}")
+            if st.get("fish"):
+                bits.append(f"钓 {st['fish']}%")
+            if bits:
+                draw_mixed(surf, " ".join(bits),
+                           (x0 - 6, y0 + slot // 2), 10,
+                           PALETTE["ink_soft"], PALETTE["gold"], align="right")
+
 
 # --------------------------------------------------------------------------
 # 物品栏 / 容器界面

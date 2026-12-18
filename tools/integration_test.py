@@ -45,36 +45,38 @@ def main() -> int:
     g.start_new_game()
     farm = g.worlds["farm"]
     p = g.player
+    # 田地坐标从地图上动态取，地图改了测试也不会失效
+    PLOT_X, PLOT_Y = sorted(farm.plots.keys())[0]
 
     # ---------- 1. 完整农事链路 ----------
     print("[1] 农事链路")
-    Interaction.use_tool(p, farm, 20, 32, "hoe")
-    Interaction.use_tool(p, farm, 20, 32, "can")
+    Interaction.use_tool(p, farm, PLOT_X, PLOT_Y, "hoe")
+    Interaction.use_tool(p, farm, PLOT_X, PLOT_Y, "can")
     p.add_item("turnip_seed", 3)
     p.hotbar[0] = "turnip_seed"
     p.equip_hotbar(0)
-    r = Interaction.use_tool(p, farm, 20, 32, "turnip_seed")
-    check("播种成功", r.ok and farm.plots[(20, 32)].crop == "turnip", r.message)
+    r = Interaction.use_tool(p, farm, PLOT_X, PLOT_Y, "turnip_seed")
+    check("播种成功", r.ok and farm.plots[(PLOT_X, PLOT_Y)].crop == "turnip", r.message)
 
     # 种下但没浇水 → 不生长
-    farm.plots[(20, 32)].watered = False
+    farm.plots[(PLOT_X, PLOT_Y)].watered = False
     g.clock_sys.minute = 25 * 60
     g.clock_sys.tick(1 / 60)
     g.sleep_transition()
-    check("未浇水不生长", farm.plots[(20, 32)].stage == 0,
-          f"stage={farm.plots[(20, 32)].stage}")
+    check("未浇水不生长", farm.plots[(PLOT_X, PLOT_Y)].stage == 0,
+          f"stage={farm.plots[(PLOT_X, PLOT_Y)].stage}")
 
     # 浇水后生长
     for _ in range(4):
-        plot = farm.plots[(20, 32)]
+        plot = farm.plots[(PLOT_X, PLOT_Y)]
         plot.watered = True
         g.clock_sys.minute = 25 * 60
         g.clock_sys.tick(1 / 60)
         g.sleep_transition()
-    check("浇水后生长到成熟", farm.plots[(20, 32)].stage == 3,
-          f"stage={farm.plots[(20, 32)].stage}")
+    check("浇水后生长到成熟", farm.plots[(PLOT_X, PLOT_Y)].stage == 3,
+          f"stage={farm.plots[(PLOT_X, PLOT_Y)].stage}")
 
-    res = harvest_plot(p, farm, farm.plots[(20, 32)])
+    res = harvest_plot(p, farm, farm.plots[(PLOT_X, PLOT_Y)])
     check("收获成功", res.ok and p.count("turnip") == 1, res.message)
 
     # ---------- 2. 经济闭环 ----------
@@ -181,9 +183,9 @@ def main() -> int:
     p.gold = 54321
     p.add_item("diamond", 3)
     # 记录存档前的农田状态（裸耕地若未浇水会按设计退回草地）
-    plot_before = (farm.plots[(20, 32)].tilled,
-                   farm.plots[(20, 32)].watered,
-                   farm.plots[(20, 32)].crop)
+    plot_before = (farm.plots[(PLOT_X, PLOT_Y)].tilled,
+                   farm.plots[(PLOT_X, PLOT_Y)].watered,
+                   farm.plots[(PLOT_X, PLOT_Y)].crop)
     path = save_game(p, g.clock_sys, g.worlds, slot=5,
                      quests=g.quests, achievements=g.achievements,
                      collection=g.collection)
@@ -198,9 +200,9 @@ def main() -> int:
     check("读档返回地图 key", isinstance(wk, str) and wk != "", str(wk))
     check("金币一致", p2.gold == 54321, str(p2.gold))
     check("物品一致", p2.count("diamond") == 3)
-    plot_after = (farm.plots[(20, 32)].tilled,
-                  farm.plots[(20, 32)].watered,
-                  farm.plots[(20, 32)].crop)
+    plot_after = (farm.plots[(PLOT_X, PLOT_Y)].tilled,
+                  farm.plots[(PLOT_X, PLOT_Y)].watered,
+                  farm.plots[(PLOT_X, PLOT_Y)].crop)
     check("农田状态一致", plot_before == plot_after,
           f"{plot_before} vs {plot_after}")
     check("图鉴数据一致", col2.seen_items == g.collection.seen_items)
@@ -230,8 +232,12 @@ def main() -> int:
     import time
     g.scene = Scene.PLAY
     g.goto("farm")
-    g.player.x = 42 * 16 + 8
-    g.player.y = 12 * 16 + 8
+    g.player.x = farm.spawn[0] * 16 + 8
+    g.player.y = farm.spawn[1] * 16 + 8
+    # 固定条件：正午晴天，测的是稳定态的帧率
+    g.clock_sys.minute = 12 * 60
+    g.clock_sys.weather = "clear"
+    g.weather_fx.set("clear", g.canvas.get_width(), g.canvas.get_height())
     for _ in range(10):
         g.update(1 / 60)
         g.render()

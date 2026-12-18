@@ -65,7 +65,11 @@ def main() -> int:
     check("农场有物件", len(farm.objects) > 100, f"{len(farm.objects)} 个")
     check("农场有田地", len(farm.plots) == 96, f"{len(farm.plots)} 格")
     check("出生点可行走", farm.walkable(*farm.spawn))
-    check("湖水阻挡通行", not farm.walkable(47, 10))
+    # 水面阻挡通行：从地图上随便找一格水
+    water = next(((tx, ty) for ty in range(farm.h) for tx in range(farm.w)
+                  if farm.tile(tx, ty) == int(Tile.WATER)), None)
+    check("水面阻挡通行", water is not None and not farm.walkable(*water),
+          f"水格 {water}")
 
     section("2. 移动与碰撞")
     p = g.player
@@ -78,13 +82,15 @@ def main() -> int:
     check("仍可行走", farm.walkable(p.tile_x, p.tile_y))
 
     section("3. 耕作链路")
-    plot = farm.plots[(20, 32)]
-    r = Interaction.use_tool(p, farm, 20, 32, "hoe")
+    # 取第一块田地（不写死坐标，地图改了也不会失效）
+    ptx, pty = sorted(farm.plots.keys())[0]
+    plot = farm.plots[(ptx, pty)]
+    r = Interaction.use_tool(p, farm, ptx, pty, "hoe")
     check("锄头翻地成功", r.ok and plot.tilled, r.message)
-    check("地块变 farmland", farm.tile(20, 32) == int(Tile.FARMLAND))
-    r2 = Interaction.use_tool(p, farm, 20, 32, "can")
+    check("地块变 farmland", farm.tile(ptx, pty) == int(Tile.FARMLAND))
+    r2 = Interaction.use_tool(p, farm, ptx, pty, "can")
     check("浇水成功", r2.ok and plot.watered)
-    check("地块变 wet", farm.tile(20, 32) == int(Tile.FARMLAND_WET))
+    check("地块变 wet", farm.tile(ptx, pty) == int(Tile.FARMLAND_WET))
 
     # 种植
     p.add_item("turnip_seed", 5)
@@ -128,9 +134,10 @@ def main() -> int:
 
     section("7. 体力消耗")
     p.energy = 1                      # 低于锄头消耗（2）
-    r = Interaction.use_tool(p, farm, 21, 32, "hoe")
+    r = Interaction.use_tool(p, farm, ptx + 1, pty, "hoe")
     check("体力不足时翻地失败", not r.ok, r.message)
-    check("体力不足时地块未变", not farm.plots[(21, 32)].tilled)
+    check("体力不足时地块未变",
+          not farm.plots[(ptx + 1, pty)].tilled)
     p.energy = p.max_energy
 
     section("8. 出货箱经济")
@@ -258,7 +265,8 @@ def main() -> int:
     check("存档读取成功", ok)
     check("金币一致", p2.gold == p.gold, f"{p2.gold} vs {p.gold}")
     check("背包一致", p2.inventory == p.inventory)
-    check("农田状态一致", g.worlds["farm"].plots[(20, 32)].tilled is True)
+    check("农田状态一致",
+          g.worlds["farm"].plots[(ptx, pty)].tilled is True)
 
     section("16. 渲染管线")
     g.scene = Scene.PLAY
@@ -418,6 +426,7 @@ def main() -> int:
         g2.update(1 / 60)
     # 找一个附近的树，比较相机移动前后它的阴影屏幕坐标
     tree = next((o for o in g2.world.objects if o.kind == "tree"), None)
+    # （地图扩大后树的位置会变，这里在全图范围内找一棵树）
     if tree is not None:
         def shadow_x(cam):
             img = CACHE.props["tree"][0]
@@ -433,10 +442,150 @@ def main() -> int:
     section("23. 输入层 · 键盘状态机与移动")
     _test_input_layer()
 
+    section("24. 装备系统 · 合成与属性")
+    _test_equipment()
+
+    section("25. 砍树与放置 · 生态循环")
+    _test_forestry()
+
     print(f"\n{'=' * 46}")
     print(f"  通过 {PASS} 项，失败 {FAIL} 项")
     print(f"{'=' * 46}")
     return 0 if FAIL == 0 else 1
+
+
+def _test_equipment() -> None:
+    """装备：穿戴 / 卸下 / 属性生效 / 配方可合成。"""
+    from sprout.equipment import GEAR, SLOTS, total_stats
+    from sprout.schedule import RECIPES
+
+    check("装备表非空", len(GEAR) >= 10, f"{len(GEAR)} 件")
+    check("五个槽位齐全", len(SLOTS) == 5, str(SLOTS))
+    check("每件装备都有槽位与属性",
+          all(g.slot in SLOTS and g.stats for g in GEAR.values()))
+    check("每件装备都有对应物品",
+          all(k in ITEMS and ITEMS[k].category == "gear" for k in GEAR))
+
+    # 属性加总
+    st = total_stats(["sturdy_boots", "miner_helm"])
+    check("属性可加总", st.get("move") == 12 and st.get("power") == 1, str(st))
+
+    # 穿戴 / 卸下
+    p = Player(100, 100)
+    p.add_item("sturdy_boots", 1)
+    base_speed = p.speed
+    base_max_e = p.max_energy
+    p.equip("sturdy_boots")
+    check("穿上装备后进入槽位", p.equipment.get("boots") == "sturdy_boots")
+    check("装备从背包取走", p.count("sturdy_boots") == 0)
+    check("移动速度提升", p.speed > base_speed,
+          f"{base_speed} -> {p.speed:.1f}")
+    check("体力上限提升", p.max_energy > base_max_e,
+          f"{base_max_e} -> {p.max_energy}")
+
+    # 同槽位替换
+    p.add_item("straw_sandals", 1)
+    p.equip("straw_sandals")
+    check("同槽位装备互相替换", p.equipment.get("boots") == "straw_sandals")
+    check("被替换的装备退回背包", p.count("sturdy_boots") == 1)
+
+    # 卸下
+    p.unequip("boots")
+    check("卸下后槽位清空", "boots" not in p.equipment)
+    check("卸下的装备回到背包", p.count("straw_sandals") == 1)
+    check("卸下后速度还原", abs(p.speed - base_speed) < 0.01,
+          f"{p.speed:.1f} vs {base_speed}")
+
+    # 配方覆盖
+    gear_recipes = [r for r in RECIPES if r.output in GEAR]
+    check("每件装备都有配方", len(gear_recipes) == len(GEAR),
+          f"{len(gear_recipes)}/{len(GEAR)}")
+
+    # 配方材料必须是真实存在的物品
+    bad = [r.key for r in RECIPES if any(k not in ITEMS for k in r.inputs)]
+    check("所有配方材料都是真实物品", not bad, str(bad))
+
+
+def _test_forestry() -> None:
+    """砍树与放置：树 → 木材 + 树苗 → 种下 → 长成大树。"""
+    import random
+    from sprout.systems import Interaction, advance_day
+
+    g = Game(headless=True)
+    g.start_new_game()
+    farm = g.worlds["farm"]
+    p = g.player
+
+    # --- 地图尺寸 ---
+    check("农场地图已扩大", farm.w >= 90 and farm.h >= 70,
+          f"{farm.w}x{farm.h}")
+    check("小镇地图已扩大", g.worlds["town"].w >= 90,
+          f"{g.worlds['town'].w}x{g.worlds['town'].h}")
+    check("荒野地图已扩大", g.worlds["wild"].w >= 85,
+          f"{g.worlds['wild'].w}x{g.worlds['wild'].h}")
+
+    # --- 自然环境 ---
+    kinds = {o.kind for o in farm.objects}
+    check("农场不再有围栏", "fence" not in kinds)
+    check("农场不再有路灯", "lamp" not in kinds)
+    check("农场有自然地貌",
+          {"tree", "bush", "flower", "fern"} <= kinds, str(sorted(kinds))[:90])
+    water = sum(1 for row in farm.tiles for t in row if t == 3)
+    check("农场有溪流与湖泊", water > 200, f"{water} 格水面")
+
+    # --- 砍树 ---
+    tree = next((o for o in farm.objects if o.kind == "tree"), None)
+    check("农场里有可砍的树", tree is not None)
+    if tree is not None:
+        wood0 = p.count("wood")
+        for _ in range(6):
+            Interaction.use_tool(p, farm, tree.x, tree.y, "axe")
+            if farm.object_at(tree.x, tree.y) is None:
+                break
+        check("树被砍倒", farm.object_at(tree.x, tree.y) is None)
+        check("砍树得到木材", p.count("wood") > wood0,
+              f"木材 {wood0} -> {p.count('wood')}")
+        check("树被移除后索引同步", tree not in farm.objects)
+
+    # --- 种植树苗 ---
+    p.add_item("sapling", 3)
+    sap_before = p.count("sapling")
+    spot = None
+    for ty in range(farm.h):
+        for tx in range(farm.w):
+            if (farm.tile(tx, ty) == 0 and farm.object_at(tx, ty) is None
+                    and farm.plot_at(tx, ty) is None
+                    and farm.walkable(tx, ty)):
+                spot = (tx, ty)
+                break
+        if spot:
+            break
+    check("能找到可种植的空地", spot is not None)
+    if spot:
+        tx, ty = spot
+        r = Interaction.use_tool(p, farm, tx, ty, "sapling")
+        check("树苗可以种下", r.ok, r.message)
+        check("地里出现树苗", farm.object_at(tx, ty) is not None
+              and farm.object_at(tx, ty).kind == "sapling")
+        check("种下后消耗一株树苗", p.count("sapling") == sap_before - 1,
+              f"剩 {p.count('sapling')}（种前 {sap_before}）")
+        # 跨日成长
+        sap = farm.object_at(tx, ty)
+        for d in range(5):
+            advance_day(farm and g.worlds, p, g.clock_sys, random.Random(d))
+        check("树苗长成大树", farm.object_at(tx, ty).kind == "tree",
+              f"现在是 {farm.object_at(tx, ty).kind}")
+        check("长成的大树会阻挡通行",
+              not farm.walkable(tx, ty))
+
+    # --- 割草得纤维 ---
+    weed = next((o for o in farm.objects if o.kind == "weed"), None)
+    check("农场里有杂草", weed is not None)
+    if weed is not None:
+        fiber0 = p.count("fiber")
+        Interaction.use_tool(p, farm, weed.x, weed.y, "scythe")
+        check("割草得到纤维", p.count("fiber") > fiber0,
+              f"纤维 {fiber0} -> {p.count('fiber')}")
 
 
 def _test_input_layer() -> None:

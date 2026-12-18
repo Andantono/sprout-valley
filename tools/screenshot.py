@@ -49,8 +49,8 @@ def main() -> int:
     # 2. 农场白天
     g.scene = Scene.PLAY
     g.clock_sys.minute = 10 * 60
-    g.player.x = 29 * 16 + 8
-    g.player.y = 26 * 16 + 8
+    g.player.x = g.world.spawn[0] * 16 + 8
+    g.player.y = g.world.spawn[1] * 16 + 8
     for _ in range(10):
         g.update(1 / 60)
     g.render()
@@ -58,9 +58,11 @@ def main() -> int:
 
     # 3. 田地（耕作 + 作物）
     from sprout.systems import Interaction
-    for i, (tx, ty) in enumerate([(20, 32), (21, 32), (22, 32), (23, 32),
-                                  (20, 33), (21, 33), (22, 33), (23, 33),
-                                  (20, 34), (21, 34), (22, 34), (23, 34)]):
+    # 田地坐标从地图上动态取
+    _plots = sorted(g.world.plots.keys())
+    _px, _py = _plots[0]
+    for i, (tx, ty) in enumerate([(_px + dx, _py + dy)
+                                  for dy in range(3) for dx in range(4)]):
         Interaction.use_tool(g.player, g.world, tx, ty, "hoe")
         Interaction.use_tool(g.player, g.world, tx, ty, "can")
         plot = g.world.plots[(tx, ty)]

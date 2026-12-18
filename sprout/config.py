@@ -65,6 +65,7 @@ def set_resolution(w: int, h: int) -> None:
     BASE_H = max(360, int(h))
     VIEW_W, VIEW_H = BASE_W, BASE_H
 TILE = 16                          # 瓦片边长（像素）
+SAPLING_DAYS = 5                    # 树苗长成大树需要的天数
 SCALE = 2                          # 默认放大倍率（内部 960x540 -> 1920x1080）
 FPS = 60                           # 逻辑帧率上限
 TITLE = "穗谷镇"
@@ -321,10 +322,19 @@ def _mk_items() -> Dict[str, Item]:
         ("sprinkler", "洒水器", "Sprinkler", 800, "每日自动浇灌四格"),
         ("kitchen", "厨房", "Kitchen", 1200, "将作物加工为菜品"),
         ("preserves_jar", "罐头瓶", "Preserves Jar", 600, "把作物变成高价商品"),
+        ("fiber", "纤维", "Fiber", 12, "割取杂草得到的柔韧纤维"),
+        ("sapling", "树苗", "Sapling", 30, "砍树得到的树苗，种下会长成大树"),
     ]
     for k, cn, en, p, desc in crafted:
         d[k] = Item(k, cn, en, "misc", p, int(p * 0.4), desc_cn=desc, desc_en=desc,
                     tags=("craftable",))
+
+    # ---- 装备（属性见 sprout/equipment.py）----
+    from .equipment import GEAR as _GEAR
+    for gk, g in _GEAR.items():
+        d[gk] = Item(gk, g.name_cn, g.name_en, "gear", 0, 0,
+                     desc_cn=g.desc_cn, desc_en=g.desc_en,
+                     tags=("gear", g.slot))
 
     # ---- 食物 ----
     foods = [

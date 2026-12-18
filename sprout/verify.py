@@ -141,7 +141,20 @@ def run(report_path: str) -> int:
         except Exception as exc:
             note("controls_move", False, str(exc))
 
-        # --- 8. 存档往返 ---
+        # --- 8. 装备系统可用 ---
+        try:
+            from sprout.equipment import GEAR
+            game.player.add_item("sturdy_boots", 1)
+            game.player.equip("sturdy_boots")
+            ok = (game.player.equipment.get("boots") == "sturdy_boots"
+                  and game.player.speed > game.player.base_speed
+                  and game.player.gear_stats.get("move") == 12)
+            note("equipment_works", ok,
+                 f"{len(GEAR)} 件装备，速度 {game.player.speed:.1f}")
+        except Exception as exc:
+            note("equipment_works", False, str(exc))
+
+        # --- 9. 存档往返 ---
         # 用独立槽位 99，绝不碰玩家的 0~9 号存档
         probe_slot = 99
         try:

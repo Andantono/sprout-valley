@@ -24,6 +24,7 @@ from .config import (
     MINUTES_PER_REAL_SECOND,
     NPC_DEFS,
     SAVE_DIR,
+    SAPLING_DAYS,
     SEASONS,
     SEASON_CN,
     TOOLS,
@@ -36,7 +37,7 @@ from .config import (
 from .entities import Player
 from .seasons import (season_fish_pool, season_forage_pool,
                       weighted_pick)
-from .world import FarmPlot, Object, Tile, World
+from .world import NON_SOLID_KINDS, FarmPlot, Object, Tile, World
 
 
 # --------------------------------------------------------------------------
@@ -186,7 +187,8 @@ class Fishing:
 
             # 判定：鱼在条内则进度上升
             if s.fish_pos > s.bar_pos - 0.16 and s.fish_pos < s.bar_pos + 0.16:
-                s.catch += dt * 0.42
+                # 装备的「钓鱼」属性让进度涨得更快
+                s.catch += dt * 0.42 * (1.0 + player.fishing_bonus() / 100.0)
             else:
                 s.catch = max(0.0, s.catch - dt * 0.22)
 
@@ -232,10 +234,10 @@ SHOP_STOCK: Dict[str, List[str]] = {
     "general": [
         "turnip_seed", "potato_seed", "cauliflower_seed", "kale_seed",
         "melon_seed", "pumpkin_seed", "corn_seed",
-        "wood", "stone", "sap",
+        "wood", "stone", "sap", "sapling",
     ],
     "workshop": [
-        "pickaxe", "axe", "hoe", "can", "sword", "rod",
+        "pickaxe", "axe", "hoe", "can", "sword", "rod", "scythe",
         "chest", "furnace", "scarecrow", "sprinkler", "preserves_jar",
     ],
     "kitchen": ["bread", "salad", "coffee", "field_snack"],
@@ -522,25 +524,57 @@ class Interaction:
                                 f"Planted {cd.name_cn}", "plant", "dust",
                                 f"+{cd.name_cn}")
 
+        if tool == "sapling":
+            # 种植：只能种在空着的草地 / 泥土上
+            if obj is not None:
+                return ActionResult(False, "这里已经有东西了",
+                                    "Something's already here")
+            if plot is not None:
+                return ActionResult(False, "别种在田里", "Don't plant on your field")
+            t = world.tile(tx, ty)
+            if t not in (int(Tile.GRASS), int(Tile.DIRT)):
+                return ActionResult(False, "这里种不了树", "Can't plant here")
+            if player.count("sapling") <= 0:
+                return ActionResult(False, "没有树苗了", "No saplings left")
+            player.remove_item("sapling", 1)
+            player.spend_energy(1)
+            player.gain_exp(3)
+            player.stats["planted_trees"] = player.stats.get("planted_trees", 0) + 1
+            world.add(Object("sapling", tx, ty, variant=0, solid=False,
+                             growth=0, hp=1))
+            return ActionResult(True, "种下了树苗", "Planted a sapling",
+                                "plant", "dust", "+树苗 Sapling")
+
         if tool == "axe":
             if obj and obj.kind in ("tree", "fruit_tree", "pine"):
-                obj.hp -= 1
+                # 装备的「工具」属性可以一次多削一点
+                obj.hp -= 1 + player.tool_power()
                 player.spend_energy(3)
                 if obj.hp <= 0:
                     world.remove(obj)
                     player.add_item("wood", random.randint(2, 5))
+                    player.add_item("sap", random.randint(0, 2))
+                    # 砍树有几率得到树苗 —— 可以再种回去
+                    if random.random() < 0.45:
+                        player.add_item("sapling", 1)
                     player.stats["mined"] += 1
                     player.gain_exp(6)
                     return ActionResult(True, "砍倒了树", "Felled the tree",
                                         "axe", "chips")
                 return ActionResult(True, "咔嚓——树干还在", "Chopped! Still standing",
                                     "axe", "chips")
+            if obj and obj.kind == "stump":
+                world.remove(obj)
+                player.add_item("wood", random.randint(1, 2))
+                player.gain_exp(2)
+                return ActionResult(True, "清理了树桩", "Cleared the stump",
+                                    "axe", "chips")
             if obj and obj.kind == "fence":
                 return ActionResult(False, "这不是树", "That's not a tree")
 
         if tool == "pickaxe":
             if obj and obj.kind.startswith("rock"):
-                obj.hp -= 1
+                obj.hp -= 1 + player.tool_power()
                 player.spend_energy(3)
                 if obj.hp <= 0:
                     world.remove(obj)
@@ -567,9 +601,13 @@ class Interaction:
             if obj and obj.kind == "weed":
                 world.remove(obj)
                 player.spend_energy(0)
+                # 割草得到纤维 —— 装备的主要材料
+                n = random.randint(1, 2)
+                player.add_item("fiber", n)
                 player.gain_exp(2)
-                return ActionResult(True, "割掉了杂草", "Cut the weeds",
-                                    "scythe", "dust")
+                return ActionResult(True, f"割掉了杂草，获得纤维 x{n}",
+                                    f"Cut weeds, gained {n} Fiber",
+                                    "scythe", "dust", f"+纤维 Fiber x{n}")
             if plot is not None and plot.crop and plot.stage >= 1:
                 # 镰刀只清理成熟作物需手收
                 return ActionResult(False, "请手动收获", "Harvest by hand")
@@ -661,8 +699,23 @@ def ship_items(player: Player) -> tuple:
 # --------------------------------------------------------------------------
 def advance_day(worlds: Dict[str, World], player: Player, clock: Clock,
                 rng: random.Random) -> Dict:
-    """一天结束：作物生长、天气重掷、施肥、商店轮换、问候恢复。"""
-    report = {"crops": [], "shipped": 0, "shipped_detail": []}
+    """一天结束：作物生长、树苗长成、天气重掷、施肥、商店轮换、问候恢复。"""
+    report = {"crops": [], "shipped": 0, "shipped_detail": [],
+              "grown_trees": 0}
+
+    # --- 树苗成长：跨过若干天长成大树 ---
+    for w in worlds.values():
+        for o in list(w.objects):
+            if o.kind != "sapling":
+                continue
+            o.growth += 1
+            if o.growth >= SAPLING_DAYS:
+                o.kind = "tree"
+                o.variant = rng.randrange(3)
+                o.hp = 3
+                o.solid = True
+                o.growth = 0
+                report["grown_trees"] += 1
 
     for w in worlds.values():
         for (px, py), plot in w.plots.items():
@@ -739,6 +792,7 @@ def save_game(player: Player, clock: Clock, worlds: Dict[str, World],
                         else str(k)): v for k, v in player.chests.items()},
             "friendship": player.friendship,
             "stats": player.stats,
+            "equipment": dict(player.equipment),
             "money_earned_total": player.money_earned_total,
         },
         "worlds": {},
@@ -755,7 +809,8 @@ def save_game(player: Player, clock: Clock, worlds: Dict[str, World],
         data["worlds"][key] = {
             "objects": [
                 {"kind": o.kind, "x": o.x, "y": o.y, "variant": o.variant,
-                 "hp": o.hp, "data": o.data, "growth": o.growth}
+                 "hp": o.hp, "data": o.data, "growth": o.growth,
+                 "solid": o.solid}
                 for o in w.objects
             ],
             "plots": {
@@ -806,18 +861,24 @@ def load_game(player: Player, clock: Clock, worlds: Dict[str, World],
         chests[k] = v
     player.chests = chests
 
+    # 装备：读回来后重算属性（上限可能被装备加成改变）
+    player.equipment = dict(pd.get("equipment") or {})
+    player.base_max_energy = 100
+    player.base_max_hp = 100
+    player.recalc_stats()
+
     wd = data.get("worlds", {})
     for key, w in worlds.items():
         info = wd.get(key)
         if not info:
             continue
         # 重建物件
-        w.objects = []
+        w.clear_objects()
         for o in info.get("objects", []):
             w.add(Object(o["kind"], o["x"], o["y"], o.get("variant", 0),
-                         solid=o["kind"] not in ("weed", "bush", "sign", "lamp",
-                                                "fence", "bin", "campfire"),
-                         hp=o.get("hp", 0), data=o.get("data", {})))
+                         solid=o.get("solid", o["kind"] not in NON_SOLID_KINDS),
+                         hp=o.get("hp", 0), data=o.get("data", {}),
+                         growth=o.get("growth", 0)))
         # 恢复农田
         for k, p in info.get("plots", {}).items():
             x, y = (int(v) for v in k.split(","))

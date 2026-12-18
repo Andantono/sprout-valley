@@ -38,7 +38,7 @@ from .config import (
     mix,
     shade,
 )
-from .art import CACHE, CROP_ART
+from .art import CACHE, CROP_ART, ground_shadow
 from .entities import NPC, Player, Slime, make_slime_frames
 from .systems import (
     ActionResult,
@@ -277,6 +277,18 @@ MOVE_TAU = 0.075
 RUN_MULT = 1.55
 
 
+# 物件种类 -> 美术资源键（查表代替长串 if/elif，热路径上快得多）
+_PROP_BY_KIND: Dict[str, str] = {
+    "tree": "tree", "fruit_tree": "fruit_tree", "pine": "pine",
+    "bush": "bush", "weed": "weed", "fence": "fence", "chest": "chest",
+    "bin": "bin", "sign": "sign", "lamp": "lamp", "bed": "bed",
+    "campfire": "campfire", "house": "house", "shop": "shop",
+    "stump": "stump", "sapling": "sapling", "flower": "flower",
+    "log": "log", "reed": "reed", "mushroom": "mushroom",
+    "lily": "lily", "boulder": "boulder", "fern": "fern",
+}
+
+
 class Game:
     def __init__(self, headless: bool = False) -> None:
         pygame.init()
@@ -415,8 +427,6 @@ class Game:
         # 光照引擎：射线投射 + 可见性多边形
         self.light_engine = LightEngine()
         self.ambient = Ambient(BASE_W, BASE_H)
-        # 落地阴影缓存（按宽度）
-        self._shadow_cache: Dict[int, pygame.Surface] = {}
         # 天气环境音状态
         self._weather_snd = ""
         self._weather_snd_t = 0.0
@@ -1139,6 +1149,7 @@ class Game:
                 # 有剑则伤害更高
                 has_sword = "sword" in p.inventory
                 dmg = (14 + p.level * 3) if has_sword else (8 + p.level * 2)
+                dmg += p.attack_bonus()      # 装备的「攻击」属性
                 drop = self.combat.damage_slime(s, dmg, p)
                 self.audio.play("swing" if has_sword else "hit")
                 self.particles.burst(s.x, s.y - 8, "hit", None)
@@ -1722,8 +1733,16 @@ class Game:
             self.weather_fx.draw_ground(s, cam_x, cam_y)
 
         # --- 深度排序绘制（2.5D 关键）---
+        # 只取视口内的物件：地图扩大到几千个物件后，
+        # 全量排序会白白吃掉每帧的预算
+        tx0 = (cam_x - 16) // TILE
+        ty0 = (cam_y - 56) // TILE          # 树冠比地块高 56 像素
+        tx1 = (cam_x + BASE_W + 16) // TILE
+        ty1 = (cam_y + BASE_H + 16) // TILE
         drawables = []
         for o in self.world.objects:
+            if not (tx0 <= o.x <= tx1 and ty0 <= o.y <= ty1):
+                continue
             drawables.append((o.depth, "obj", o))
         for n in self.npcs:
             # 村民只出现在地面场景（农场 / 小镇 / 荒野）
@@ -1796,55 +1815,31 @@ class Game:
             pygame.draw.circle(s, PALETTE["rose"], (bx + 26, by + 26), 2)
 
     def draw_object(self, s: pygame.Surface, o: Object, cam_x: int, cam_y: int) -> None:
-        img = None
-        if o.kind in ("tree", "fruit_tree", "pine"):
-            key = {"tree": "tree", "fruit_tree": "fruit_tree", "pine": "pine"}[o.kind]
-            lst = CACHE.props.get(key)
-            if lst:
-                img = lst[o.variant % len(lst)]
-        elif o.kind.startswith("rock"):
-            lst = CACHE.props.get(o.kind)
-            if lst:
-                img = lst[0]
-        elif o.kind in ("bush",):
-            lst = CACHE.props.get("bush_berry" if o.data.get("berry") else "bush")
-            if lst:
-                img = lst[o.variant % len(lst)]
-        elif o.kind == "weed":
-            lst = CACHE.props.get("weed")
-            if lst:
-                img = lst[o.variant % len(lst)]
-        elif o.kind == "fence":
-            img = CACHE.props["fence"][0]
-        elif o.kind == "chest":
-            img = CACHE.props["chest"][0]
-        elif o.kind == "bin":
-            img = CACHE.props["bin"][0]
-        elif o.kind == "sign":
-            img = CACHE.props["sign"][0]
-        elif o.kind == "lamp":
-            img = CACHE.props["lamp"][0]
-        elif o.kind == "bed":
-            img = CACHE.props["bed"][0]
-        elif o.kind == "campfire":
-            img = CACHE.props["campfire"][int(self.frame / 12) % 2]
-        elif o.kind == "house":
-            lst = CACHE.props["house"]
-            img = lst[o.variant % len(lst)]
-        elif o.kind == "shop":
-            img = CACHE.props["shop"][0]
-
-        if img is None:
+        # 查表取图（比长串 if/elif 快，物件多时差别很明显）
+        key = _PROP_BY_KIND.get(o.kind)
+        if key is None:
+            if o.kind.startswith("rock"):
+                key = o.kind
+            else:
+                return
+        lst = CACHE.props.get(key)
+        if not lst:
             return
+        if o.kind == "bush":
+            lst = CACHE.props.get("bush_berry" if o.data.get("berry") else "bush",
+                                  lst)
+        if o.kind == "sapling":
+            img = lst[min(len(lst) - 1, o.growth // 2)]
+        elif o.kind == "campfire":
+            img = lst[int(self.frame / 12) % len(lst)]
+        else:
+            img = lst[o.variant % len(lst)]
 
-        sx = o.x * TILE + TILE // 2 - img.get_width() // 2
-        sy = o.y * TILE + TILE - img.get_height()
-        # 阴影：贴在物件底部。注意要减去相机偏移，
-        # 否则阴影会停在世界坐标上，不随画面滚动。
-        if o.kind in ("tree", "fruit_tree", "pine", "house", "shop", "bush"):
-            sh = self._ground_shadow(img.get_width())
-            s.blit(sh, (sx + img.get_width() // 2 - sh.get_width() // 2 - cam_x,
-                        o.y * TILE + TILE - 5 - cam_y))
+        iw = img.get_width()
+        ih = img.get_height()
+        sx = o.x * TILE + TILE // 2 - iw // 2
+        sy = o.y * TILE + TILE - ih
+        # 落地阴影是静态的，已经烘焙进地面大图，这里只画本体
         s.blit(img, (sx - cam_x, sy - cam_y))
 
         # 交互提示
@@ -1904,19 +1899,54 @@ class Game:
         return self.ambient._vignette_mask()
 
     def _ground_shadow(self, width: int) -> pygame.Surface:
-        """按宽度缓存的落地阴影（椭圆，柔边）。"""
-        key = max(10, width // 2)
-        sh = self._shadow_cache.get(key)
-        if sh is None:
-            w = key
-            sh = pygame.Surface((w, 7), pygame.SRCALPHA)
-            # 柔边椭圆：分两层叠加，中间实、边缘淡
-            pygame.draw.ellipse(sh, (18, 16, 26, 42),
-                                pygame.Rect(0, 1, w, 5))
-            pygame.draw.ellipse(sh, (18, 16, 26, 34),
-                                pygame.Rect(2, 2, max(1, w - 4), 3))
-            self._shadow_cache[key] = sh
-        return sh
+        """按宽度缓存的落地阴影（椭圆，柔边）。
+
+        静态阴影已经烘焙进地面大图，这里只保留给动态物件用。
+        """
+        return ground_shadow(width)
+
+    def _draw_equipment(self, s: pygame.Surface, r: pygame.Rect,
+                         pos: Tuple[int, int]) -> None:
+        """背包下方的装备栏：五个槽位 + 当前属性加成。"""
+        from .equipment import GEAR, SLOT_LABELS, SLOTS, stats_text
+        ex, ey = pos
+        draw_mixed(s, "装备 Equipment", (ex, ey - 18), 12,
+                   PALETTE["ink_soft"], PALETTE["gold"])
+        cw, gap = 40, 8
+        for i, slot in enumerate(SLOTS):
+            cr = pygame.Rect(ex + i * (cw + gap), ey, cw, cw)
+            key = self.player.equipment.get(slot)
+            filled = bool(key)
+            panel(s, cr, PALETTE["paper_warm"] if filled else PALETTE["paper_dim"],
+                  225, PALETTE["ink"], 170 if filled else 60, radius=2,
+                  shadow=False)
+            cn, en = SLOT_LABELS[slot]
+            if key and key in GEAR:
+                icon = CACHE.icons.get(key)
+                if icon:
+                    s.blit(icon, (cr.centerx - icon.get_width() // 2,
+                                  cr.centery - icon.get_height() // 2))
+            else:
+                draw_mixed(s, cn[0], (cr.centerx, cr.centery - 6), 11,
+                           PALETTE["ink_soft"], PALETTE["gold"], align="center")
+                draw_mixed(s, en, (cr.centerx, cr.centery + 6), 8,
+                           PALETTE["ink_soft"], PALETTE["gold"], align="center")
+        # 属性加成汇总
+        st = self.player.gear_stats
+        txt = ("当前加成：" + stats_text(st)) if st else "当前加成：无"
+        draw_mixed(s, txt, (r.right - 26, ey + 14), 11,
+                   PALETTE["ink_soft"], PALETTE["gold"], align="right")
+
+    def _equipment_slot_at(self, mx: int, my: int) -> str:
+        """点击位置落在哪个装备槽上（返回槽位 key，没点到返回空串）。"""
+        from .equipment import SLOTS
+        r, _grid, (ex, ey), _hb, _rows, _cols, _total = self._inventory_layout()
+        cw, gap = 40, 8
+        for i, slot in enumerate(SLOTS):
+            cr = pygame.Rect(ex + i * (cw + gap), ey, cw, cw)
+            if cr.collidepoint(mx, my):
+                return slot
+        return ""
 
     def draw_dialog(self, s: pygame.Surface) -> None:
         """对话框：纸色面板 + 衬线中英混排 + 打字机效果。
@@ -2040,20 +2070,32 @@ class Game:
                     draw_mixed(s, "喜欢", (cr.right - 44, cr.y + 2), 10,
                                PALETTE["gold"], align="right")
 
-    def draw_inventory(self, s: pygame.Surface) -> None:
-        """背包界面：左背包、右信息，极简网格。"""
+    def _inventory_layout(self):
+        """背包界面的统一布局（绘制与点击判定共用，避免错位）。
 
+        返回 (面板矩形, 网格矩形, 装备槽起点, 快捷栏 y, 行数, 列数, 总格数)
+        """
         inv_keys = list(self.player.inventory.keys())
-        slots: List[Optional[str]] = list(inv_keys)
-        # 网格按内容行数自适应，避免大片留白
-        rows = max(3, min(6, ((len(slots) + 9) // 10) or 1))
+        rows = max(3, min(6, ((len(inv_keys) + 9) // 10) or 1))
         cols = 10
         total = rows * cols
-
         w = 580
         grid_h = rows * self.container.CELL + (rows - 1) * self.container.GAP
-        h = 96 + grid_h + 108          # 标题区 + 网格 + 快捷栏区
+        h = 96 + grid_h + 200          # 标题 + 网格 + 装备区 + 快捷栏 + 提示
         r = pygame.Rect(BASE_W // 2 - w // 2, max(20, BASE_H // 2 - h // 2), w, h)
+        y = r.y + 18 + 25
+        grid = self.container.grid_rect(r.x + 26, y + 12, cols, rows)
+        grid_end = grid.y + grid_h
+        eq_top = grid_end + 30          # 装备槽顶边
+        hb_y = grid_end + 100           # 快捷栏顶边
+        return r, grid, (r.x + 26, eq_top), hb_y, rows, cols, total
+
+    def draw_inventory(self, s: pygame.Surface) -> None:
+        """背包界面：背包网格 + 装备栏 + 快捷栏。"""
+        r, grid, eq_pos, hb_y, rows, cols, total = self._inventory_layout()
+        inv_keys = list(self.player.inventory.keys())
+        slots: List[Optional[str]] = list(inv_keys)
+
         panel(s, r, PALETTE["paper"], 248, PALETTE["ink"], 210,
               accent=PALETTE["gold"])
 
@@ -2062,12 +2104,13 @@ class Game:
                    (r.right - 26, r.y + 26), 12, PALETTE["ink_soft"], align="right")
         divider(s, r.x + 26, y, r.right - 26)
 
-        grid = self.container.grid_rect(r.x + 26, y + 12, cols, rows)
         self.container.draw_grid(s, grid, slots + [None] * (total - len(slots)),
                                  self.player.inventory, cols)
 
-        # 快捷栏
-        hb_y = r.bottom - 84
+        # ---------------- 装备区 ----------------
+        self._draw_equipment(s, r, eq_pos)
+
+        # ---------------- 快捷栏 ----------------
         draw_mixed(s, "快捷栏 Hotbar", (r.x + 26, hb_y - 20), 12,
                    PALETTE["ink_soft"], PALETTE["gold"])
         for i, key in enumerate(self.player.hotbar):
@@ -2084,8 +2127,9 @@ class Game:
                                   cr.centery - icon.get_height() // 2))
 
         # 提示
-        draw_mixed(s, "ESC / I 关闭 · 数字键切换快捷栏 · 左键装备到快捷栏",
-                   (r.centerx, r.bottom - 30), 11, PALETTE["ink_soft"],
+        draw_mixed(s, "ESC / I 关闭 · 数字键切换快捷栏 · 左键装备到快捷栏 · "
+                      "点击装备栏可穿脱",
+                   (r.centerx, r.bottom - 26), 11, PALETTE["ink_soft"],
                    PALETTE["gold"], align="center")
 
         # 悬停提示
@@ -2652,31 +2696,28 @@ class Game:
                         return
 
         if self.scene == Scene.INVENTORY:
+            # 装备槽：点击穿 / 脱
+            slot = self._equipment_slot_at(mx, my)
+            if slot:
+                self.toggle_equipment_slot(slot)
+                return
             # 找到被点击的格子
+            (_r, grid, _eq, hb_y, _rows, _cols, _total) = self._inventory_layout()
             inv_keys = list(self.player.inventory.keys())
-            rows = max(3, min(6, ((len(inv_keys) + 9) // 10) or 1))
-            cols = 10
-            grid_h = rows * self.container.CELL + (rows - 1) * self.container.GAP
-            w = 580
-            h = 96 + grid_h + 108
-            r = pygame.Rect(BASE_W // 2 - w // 2, max(20, BASE_H // 2 - h // 2), w, h)
-            y = rule_title_y = r.y + 18 + 25
-            grid = self.container.grid_rect(r.x + 26, y + 12, cols, rows)
             for i, k in enumerate(inv_keys):
                 cr = self.container.cell_rect(grid.x, grid.y, i)
                 if cr.collidepoint(mx, my):
                     self.equip_or_use(k)
                     return
             # 快捷栏格
-            hb_y = r.bottom - 84
             for i in range(len(self.player.hotbar)):
-                cr = pygame.Rect(r.x + 26 + i * 38, hb_y, 34, 34)
+                cr = pygame.Rect(_r.x + 26 + i * 38, hb_y, 34, 34)
                 if cr.collidepoint(mx, my):
                     self.player.equip_hotbar(i)
                     return
 
     def equip_or_use(self, key: str) -> None:
-        """背包中点击物品：工具/种子装入快捷栏，食物直接食用。"""
+        """背包中点击物品：装备类直接穿戴，其它装入快捷栏，食物直接食用。"""
         item = ITEMS.get(key)
         if not item:
             return
@@ -2688,6 +2729,12 @@ class Game:
                                  self.player.hp + item.health)
             self.audio.play("eat")
             self.notify(f"吃下了 {item.name_cn} · Ate {item.name_en}")
+            return
+        # 装备类：直接穿上
+        if item.category == "gear":
+            self.player.equip(key)
+            self.audio.play("click")
+            self.notify(f"穿上了 {item.name_cn} · Equipped {item.name_en}")
             return
         # 放入快捷栏第一个空格
         for i, h in enumerate(self.player.hotbar):
@@ -2702,6 +2749,29 @@ class Game:
         self.player.equip_hotbar(self.player.selected)
         self.audio.play("click")
         self.notify(f"已装备 {item.name_cn} · Equipped {item.name_en}")
+
+    def toggle_equipment_slot(self, slot: str) -> None:
+        """点击装备槽：已穿则脱下，未穿则从背包里找一件穿上。"""
+        from .equipment import GEAR, SLOT_LABELS
+        if not slot:
+            return
+        current = self.player.equipment.get(slot)
+        if current:
+            self.player.unequip(slot)
+            self.audio.play("click")
+            self.notify(f"脱下了 {GEAR[current].name_cn} · "
+                        f"Removed {GEAR[current].name_en}")
+            return
+        # 从背包里找该槽位的第一件
+        for key in list(self.player.inventory.keys()):
+            g = GEAR.get(key)
+            if g and g.slot == slot:
+                self.player.equip(key)
+                self.audio.play("click")
+                self.notify(f"穿上了 {g.name_cn} · Equipped {g.name_en}")
+                return
+        self.audio.play("error")
+        self.notify(f"没有可用的{SLOT_LABELS[slot][0]} · No gear for that slot")
 
     def blit_to_screen(self) -> None:
         """把内部画布贴到窗口。

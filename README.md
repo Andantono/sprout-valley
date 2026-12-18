@@ -37,8 +37,11 @@
 
 ### 方式一：直接玩（推荐，无需安装任何东西）
 
-下载仓库里的 **`穗谷镇.exe`**，双击即可运行。存档写在
-`%USERPROFILE%\.sprout_valley\`，与程序目录无关。
+从 **[Releases 页面](https://github.com/Andantono/sprout-valley/releases)**
+下载 `SproutValley-v1.0.0-win64.exe`（约 22 MB），双击即可运行，
+目标机器**不需要安装 Python**。
+
+存档写在 `%USERPROFILE%\.sprout_valley\`，与程序目录无关。
 
 ### 方式二：从源码运行
 

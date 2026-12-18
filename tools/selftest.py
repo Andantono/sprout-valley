@@ -430,10 +430,159 @@ def main() -> int:
     else:
         check("阴影随相机同步偏移", False, "农场里没有树")
 
+    section("23. 输入层 · 键盘状态机与移动")
+    _test_input_layer()
+
     print(f"\n{'=' * 46}")
     print(f"  通过 {PASS} 项，失败 {FAIL} 项")
     print(f"{'=' * 46}")
     return 0 if FAIL == 0 else 1
+
+
+def _test_input_layer() -> None:
+    """输入层专项：双通道鲁棒性、焦点防卡键、移动手感。"""
+    from sprout.input import DEFAULT_BINDINGS, InputManager
+
+    # --- 1. 绑定表 ---
+    check("默认绑定含四个方向键",
+          all(k in DEFAULT_BINDINGS for k in ("up", "down", "left", "right")))
+    check("WASD 与方向键都绑定在移动上",
+          pygame.K_w in DEFAULT_BINDINGS["up"]
+          and pygame.K_UP in DEFAULT_BINDINGS["up"]
+          and pygame.K_a in DEFAULT_BINDINGS["left"])
+    check("任务与工具不再抢同一个键",
+          not (set(DEFAULT_BINDINGS["quests"])
+               & set(DEFAULT_BINDINGS["tool"])),
+          f"quests={DEFAULT_BINDINGS['quests']} tool={DEFAULT_BINDINGS['tool']}")
+
+    # --- 2. 事件通道：KEYDOWN / KEYUP ---
+    im = InputManager()
+    im.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_d, mod=0))
+    check("KEYDOWN 后按键被记录", im.key_down(pygame.K_d))
+    check("动作 down 可查询", im.is_down("right"))
+    im.handle_event(pygame.event.Event(pygame.KEYUP, key=pygame.K_d, mod=0))
+    check("KEYUP 后按键被清除", not im.key_down(pygame.K_d))
+
+    # --- 3. 焦点丢失清键（防卡键）---
+    im = InputManager()
+    im.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_d, mod=0))
+    im.handle_event(pygame.event.Event(pygame.WINDOWFOCUSLOST))
+    check("失焦后清空按住状态", not im.down, f"down={im.down}")
+    check("失焦标记为 False", im.focused is False)
+    im.handle_event(pygame.event.Event(pygame.WINDOWFOCUSGAINED))
+    check("重新获得焦点后标记恢复", im.focused is True)
+
+    # --- 4. 方向轴：归一化 ---
+    im = InputManager()
+    im.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_d, mod=0))
+    im.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_s, mod=0))
+    im.handle_event(pygame.event.Event(pygame.KEYUP, key=pygame.K_d, mod=0))
+    im.handle_event(pygame.event.Event(pygame.KEYUP, key=pygame.K_s, mod=0))
+    im.begin_frame()
+    ax, ay = im.axis()
+    check("无按键时方向为零", ax == 0.0 and ay == 0.0)
+
+    # --- 5. 游戏内移动：SDL 通道失效时仍能动（关键回归）---
+    class _DeadKeys:
+        def __getitem__(self, k):
+            return False
+
+    orig_get = pygame.key.get_pressed
+    try:
+        pygame.key.get_pressed = lambda: _DeadKeys()
+        g = Game(headless=True)
+        g.start_new_game()
+        g.scene = Scene.PLAY
+        for _ in range(5):
+            g.update(1 / 60)
+        g.player.vx = g.player.vy = 0.0
+        x0 = g.player.x
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_d,
+                                             mod=0))
+        for _ in range(60):
+            g.handle_events()
+            g.update(1 / 60)
+        pygame.event.post(pygame.event.Event(pygame.KEYUP, key=pygame.K_d,
+                                             mod=0))
+        moved = g.player.x - x0
+        check("SDL 键盘状态失效时仍可移动", moved > 20.0,
+              f"60 帧位移 {moved:.1f}px")
+
+        # 反向：事件全丢时靠 SDL 快照也能动
+        class _LiveKeys:
+            def __getitem__(self, k):
+                return k == pygame.K_d
+
+        pygame.key.get_pressed = lambda: _LiveKeys()
+        g.player.vx = g.player.vy = 0.0
+        x0 = g.player.x
+        for _ in range(60):
+            g.handle_events()
+            g.update(1 / 60)
+        moved = g.player.x - x0
+        check("键盘事件丢失时靠 SDL 快照仍可移动", moved > 20.0,
+              f"60 帧位移 {moved:.1f}px")
+    finally:
+        pygame.key.get_pressed = orig_get
+
+    # --- 6. 移动手感：加速渐入、停止归零、奔跑更快 ---
+    try:
+        pygame.key.get_pressed = lambda: _DeadKeys()
+        g = Game(headless=True)
+        g.start_new_game()
+        g.scene = Scene.PLAY
+        for _ in range(5):
+            g.update(1 / 60)
+        g.player.vx = g.player.vy = 0.0
+        x0 = g.player.x
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_d,
+                                             mod=0))
+        g.handle_events()
+        g.update(1 / 60)
+        first = g.player.x - x0
+        for _ in range(59):
+            g.handle_events()
+            g.update(1 / 60)
+        total = g.player.x - x0
+        pygame.event.post(pygame.event.Event(pygame.KEYUP, key=pygame.K_d,
+                                             mod=0))
+        for _ in range(40):
+            g.handle_events()
+            g.update(1 / 60)
+        check("起步有加速渐入", 0.0 < first < total / 20,
+              f"首帧 {first:.2f}px / 全程 {total:.1f}px")
+        check("松手后速度归零", abs(g.player.vx) < 0.01,
+              f"残余速度 {g.player.vx:.3f}")
+
+        # 奔跑
+        g.player.vx = g.player.vy = 0.0
+        x0 = g.player.x
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_d,
+                                             mod=0))
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN,
+                                             key=pygame.K_LSHIFT, mod=0))
+        for _ in range(60):
+            g.handle_events()
+            g.update(1 / 60)
+        run_dist = g.player.x - x0
+        pygame.event.post(pygame.event.Event(pygame.KEYUP, key=pygame.K_d,
+                                             mod=0))
+        pygame.event.post(pygame.event.Event(pygame.KEYUP,
+                                             key=pygame.K_LSHIFT, mod=0))
+        check("Shift 奔跑比走路快", run_dist > total * 1.2,
+              f"奔跑 {run_dist:.1f}px vs 走路 {total:.1f}px")
+    finally:
+        pygame.key.get_pressed = orig_get
+
+    # --- 7. 手柄轴映射 ---
+    im = InputManager()
+    im._update_joy_axis(0, 1.0)
+    im._update_joy_axis(1, 0.0)
+    jx, jy = im.axis()
+    check("手柄右摇杆转为 +x", jx > 0.9 and abs(jy) < 0.01, f"({jx:.2f},{jy:.2f})")
+    im._update_joy_axis(0, 0.05)
+    jx, _ = im.axis()
+    check("手柄死区被忽略", jx == 0.0, f"{jx:.2f}")
 
 
 if __name__ == "__main__":

@@ -242,10 +242,113 @@ def main() -> int:
     fps = 200 / (time.perf_counter() - t0)
     check("帧率达标 (>50fps)", fps > 50, f"{fps:.0f} fps")
 
+    # ---------- 11. 操控链路：按键 → 走路 → 交互 ----------
+    print("\n[11] 操控链路")
+    _test_controls(g)
+
     print(f"\n{'=' * 46}")
     print(f"  通过 {PASS} 项，失败 {FAIL} 项")
     print(f"{'=' * 46}")
     return 0 if FAIL == 0 else 1
+
+
+def _test_controls(g) -> None:
+    """端到端验证：模拟真实按键，走到一个目标格并触发交互。"""
+    import pygame as pg
+
+    class _DeadKeys:
+        """把 SDL 的键盘快照通道彻底掐断，只留事件通道。"""
+
+        def __getitem__(self, k):
+            return False
+
+    def press(key):
+        pg.event.post(pg.event.Event(pg.KEYDOWN, key=key, mod=0))
+
+    def release(key):
+        pg.event.post(pg.event.Event(pg.KEYUP, key=key, mod=0))
+
+    orig = pg.key.get_pressed
+    pg.key.get_pressed = lambda: _DeadKeys()
+    try:
+        g.scene = Scene.PLAY
+        g.goto("farm")
+        g.player.x = 29 * 16 + 8
+        g.player.y = 26 * 16 + 8
+        g.player.vx = g.player.vy = 0.0
+        for _ in range(5):
+            g.handle_events()
+            g.update(1 / 60)
+
+        # 1) 四个方向都能走
+        for name, key, dx, dy in (("右 D", pg.K_d, 1, 0),
+                                  ("左 A", pg.K_a, -1, 0),
+                                  ("下 S", pg.K_s, 0, 1),
+                                  ("上 W", pg.K_w, 0, -1)):
+            g.player.vx = g.player.vy = 0.0
+            x0, y0 = g.player.x, g.player.y
+            press(key)
+            for _ in range(40):
+                g.handle_events()
+                g.update(1 / 60)
+            release(key)
+            for _ in range(3):
+                g.handle_events()
+                g.update(1 / 60)
+            ddx, ddy = g.player.x - x0, g.player.y - y0
+            ok = (ddx * dx + ddy * dy) > 10 and abs(ddx * dy) < 12 \
+                and abs(ddy * dx) < 12
+            check(f"按 {name} 能朝该方向移动", ok,
+                  f"Δ=({ddx:.1f}, {ddy:.1f})")
+
+        # 2) 走到指定格（用按键导航到隔壁格）
+        g.player.vx = g.player.vy = 0.0
+        g.player.x = 29 * 16 + 8
+        g.player.y = 26 * 16 + 8
+        for _ in range(3):
+            g.handle_events()
+            g.update(1 / 60)
+        tx, ty = g.player.tile_x + 3, g.player.tile_y
+        press(pg.K_d)
+        for _ in range(150):
+            g.handle_events()
+            g.update(1 / 60)
+            if g.player.tile_x >= tx:
+                break
+        release(pg.K_d)
+        for _ in range(3):
+            g.handle_events()
+            g.update(1 / 60)
+        check("持续按方向键能走到目标格",
+              abs(g.player.tile_x - tx) <= 1 and g.player.tile_y == ty,
+              f"到达 ({g.player.tile_x}, {g.player.tile_y})，目标 ({tx}, {ty})")
+
+        # 3) 失焦后不卡键（切走再切回来，角色不应该自己走）
+        g.player.vx = g.player.vy = 0.0
+        press(pg.K_d)
+        for _ in range(5):
+            g.handle_events()
+            g.update(1 / 60)
+        pg.event.post(pg.event.Event(pg.WINDOWFOCUSLOST))
+        g.handle_events()
+        x0 = g.player.x
+        for _ in range(30):
+            g.handle_events()
+            g.update(1 / 60)
+        check("失焦后不会卡键持续移动", abs(g.player.x - x0) < 1.0,
+              f"失焦后位移 {g.player.x - x0:.2f}px")
+        pg.event.post(pg.event.Event(pg.WINDOWFOCUSGAINED))
+        g.handle_events()
+
+        # 4) 快捷键仍然有效
+        g.player.hotbar[0] = "hoe"
+        g.player.selected = 5
+        pg.event.post(pg.event.Event(pg.KEYDOWN, key=pg.K_1, mod=0))
+        g.handle_events()
+        check("数字键切换快捷栏仍然有效", g.player.selected == 0,
+              f"selected={g.player.selected}")
+    finally:
+        pg.key.get_pressed = orig
 
 
 if __name__ == "__main__":

@@ -137,15 +137,17 @@ class SettingsState:
 # 操作说明表
 CONTROLS: List[Tuple[str, str]] = [
     ("W A S D / 方向键", "移动 Move"),
+    ("Shift", "奔跑 Run"),
     ("Ctrl / J（按住）", "使用工具 Use tool"),
     ("E", "交互 Interact"),
     ("空格", "钓鱼 / 攻击 Fish / Attack"),
     ("1 – 0", "切换快捷栏 Hotbar"),
     ("I / Tab", "背包 Inventory"),
-    ("J", "任务与成就 Quests"),
+    ("Q", "任务与成就 Quests"),
     ("C", "图鉴 Codex"),
     ("K", "制作 Crafting"),
     ("M", "小地图 Minimap"),
     ("F11", "全屏 Fullscreen"),
     ("Esc", "暂停 Pause"),
+    ("手柄 / Gamepad", "左摇杆移动，A 确认，B 取消"),
 ]

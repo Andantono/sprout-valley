@@ -69,6 +69,7 @@ from .schedule import Crafting, RECIPES, Scheduler
 from .codex import Collection
 from .settings import CONTROLS, SETTINGS, SettingsState
 from .combat import CombatSystem, SLIME_AI
+from .input import InputManager
 from .lighting import (
     SCENE_GRADE,
     Ambient,
@@ -270,6 +271,12 @@ class Scene:
     SETTINGS = "settings"
 
 
+# 移动手感：速度平滑的时间常数（秒）。
+# 越小越跟手，越大越有惯性。MOVE_TAU=0.075 ≈ 63% 速度在 75ms 内达到。
+MOVE_TAU = 0.075
+RUN_MULT = 1.55
+
+
 class Game:
     def __init__(self, headless: bool = False) -> None:
         pygame.init()
@@ -295,6 +302,8 @@ class Game:
 
         self.scale = 1
         self.fullscreen = False
+        # 统一输入层：键盘事件 + SDL 快照双通道，手柄可选
+        self.input = InputManager()
         self.screen = pygame.display.set_mode((config.BASE_W, config.BASE_H),
                                               pygame.RESIZABLE)
         pygame.display.set_caption(f"{TITLE} · {TITLE_EN}")
@@ -385,7 +394,6 @@ class Game:
         self.settings = {"music": 0.55, "sfx": 0.6, "scale": SCALE}
         self.day_end_report: Dict = {}
         self.paused = False
-        self.key_e_prev = False
         self.tool_hold_t = 0.0
         # 任务与成就
         self.quests = QuestLog()
@@ -550,7 +558,11 @@ class Game:
     # ------------------------------------------------------------------
     def handle_events(self) -> None:
         mouse_moved = False
+        # 先刷新输入层：清空瞬时状态、读 SDL 快照、计算长按重复
+        self.input.begin_frame()
         for ev in pygame.event.get():
+            # 所有事件先交给输入层（它同时维护键盘 / 鼠标 / 手柄状态）
+            self.input.handle_event(ev)
             if ev.type == pygame.QUIT:
                 self.running = False
             elif ev.type == pygame.KEYDOWN:
@@ -563,9 +575,24 @@ class Game:
                 # 窗口被拖拽缩放：重建画布
                 self.canvas = pygame.Surface((BASE_W, BASE_H)).convert()
                 self._panel_buf = None
+            elif ev.type == pygame.WINDOWFOCUSLOST:
+                # 失焦：清掉移动惯性，避免角色在后台继续漂
+                self.player.vx = 0.0
+                self.player.vy = 0.0
+                self.tool_hold_t = 0.0
+        # 长按重复：菜单里按住方向键可以连续滚动
+        for key in self.input.repeats:
+            if key in self._nav_keys():
+                self.on_key(key)
         # 鼠标移动会改变背包的悬停提示，弹窗缓存失效
         if mouse_moved:
             self._panel_buf = None
+
+    @staticmethod
+    def _nav_keys() -> Tuple[int, ...]:
+        """可以长按重复的导航键。"""
+        return (pygame.K_UP, pygame.K_DOWN, pygame.K_LEFT, pygame.K_RIGHT,
+                pygame.K_w, pygame.K_s, pygame.K_a, pygame.K_d)
 
     def on_key(self, key: int) -> None:
         # 任何按键都会改变弹窗内容（选中态 / 进度），缓存失效
@@ -582,6 +609,9 @@ class Game:
                 self.menu.move(1)
             elif key in (pygame.K_RETURN, pygame.K_SPACE):
                 self.activate_menu(self.menu.activate())
+            elif key == pygame.K_ESCAPE:
+                # 标题界面按 Esc 直接退出（菜单里也有「退出」项）
+                self.running = False
             return
 
         if self.scene == Scene.PAUSED:
@@ -599,7 +629,7 @@ class Game:
             self.on_dialog_key(key)
             return
         if self.scene == Scene.QUESTS:
-            if key in (pygame.K_ESCAPE, pygame.K_j):
+            if key in (pygame.K_ESCAPE, pygame.K_q):
                 self.scene = Scene.PLAY
             return
 
@@ -680,7 +710,7 @@ class Game:
                 self.scene = Scene.PAUSED
             elif key in (pygame.K_i, pygame.K_TAB):
                 self.set_scene(Scene.INVENTORY)
-            elif key == pygame.K_j:
+            elif key == pygame.K_q:
                 self.open_quests_panel()
             elif key == pygame.K_c:
                 self.set_scene(Scene.CODEX)
@@ -1250,27 +1280,30 @@ class Game:
     def update_play(self, dt: float) -> None:
         p = self.player
         p.clock_season = self.clock_sys.season
-        keys = pygame.key.get_pressed()
 
         # --- 移动 ---
-        dx = dy = 0
-        if keys[pygame.K_LEFT] or keys[pygame.K_a]:
-            dx -= 1
-        if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
-            dx += 1
-        if keys[pygame.K_UP] or keys[pygame.K_w]:
-            dy -= 1
-        if keys[pygame.K_DOWN] or keys[pygame.K_s]:
-            dy += 1
+        # 方向来自统一输入层（键盘事件 + SDL 快照双通道 + 手柄摇杆）
+        ax, ay = self.input.axis()
+        target = p.speed
+        if self.input.is_down("run"):
+            target *= 1.55
+        if self.fishing.state.active:
+            target *= 1.35
+        tx, ty = ax * target, ay * target
 
-        if dx and dy:
-            dx *= 0.7071
-            dy *= 0.7071
+        # 指数平滑：起步干脆、停下不飘（帧率无关）
+        k = 1.0 - math.exp(-dt / MOVE_TAU)
+        p.vx += (tx - p.vx) * k
+        p.vy += (ty - p.vy) * k
+        # 速度太小时直接归零，避免无限小步导致抖动
+        if abs(p.vx) < 0.6:
+            p.vx = 0.0
+        if abs(p.vy) < 0.6:
+            p.vy = 0.0
 
-        speed = p.speed * (1.35 if self.fishing.state.active else 1.0)
-        if dx:
-            p.face_right = dx > 0
-        moved = p.try_move(dx * speed * dt, dy * speed * dt, self.world)
+        if ax:
+            p.face_right = ax > 0
+        moved = p.try_move(p.vx * dt, p.vy * dt, self.world)
         p.moving = moved
         p.anim.update(dt, moved, 4)
 
@@ -1278,7 +1311,7 @@ class Game:
             self.audio.play("step")
 
         # --- 工具使用（按住 Ctrl / J 持续作用于面前格）---
-        if keys[pygame.K_LCTRL] or keys[pygame.K_j]:
+        if self.input.is_down("tool"):
             self.tool_hold_t += dt
             if self.tool_hold_t >= 0.28:
                 self.tool_hold_t = 0.0
@@ -1381,10 +1414,9 @@ class Game:
                 self.notify("鱼跑掉了…")
                 self.fishing.end()
 
-        # --- 交互键（边沿触发，避免连按重复）---
-        if keys[pygame.K_e] and not self.key_e_prev:
-            self.interact()
-        self.key_e_prev = keys[pygame.K_e] != 0
+        # --- 交互键 ---
+        # 注意：E 的交互已在 on_key() 里由 KEYDOWN 事件触发，
+        # 这里不再重复做边沿检测，否则一次按键会触发两次交互。
 
         # --- 夜晚自动回家 ---
         if self.clock_sys.minute > 25 * 60:
@@ -1513,7 +1545,7 @@ class Game:
         if self.scene == Scene.TITLE:
             ui.draw_title(s, self.title_t)
             self.menu.draw(s, self.title_t)
-            hint = "↑↓ 选择   Enter 确认 · Navigate & Confirm"
+            hint = "W / ↑↓ 选择   Enter 确认 · Navigate & Confirm"
             draw_mixed(s, hint, (BASE_W // 2, BASE_H - 24), 12,
                        PALETTE["ink_soft"], PALETTE["gold"], align="center")
             # 存档槽位提示
@@ -1522,6 +1554,10 @@ class Game:
             info = (f"存档槽位 {slot + 1} · "
                     f"{'已有存档' if exists else '空槽位'}")
             draw_mixed(s, info, (BASE_W // 2, BASE_H - 44), 11,
+                       PALETTE["ink_soft"], PALETTE["gold"], align="center")
+            # 操作速查：让人一眼知道进游戏后怎么走
+            tips = "WASD / 方向键 移动   E 交互   Shift 奔跑   Esc 暂停"
+            draw_mixed(s, tips, (BASE_W // 2, BASE_H - 66), 11,
                        PALETTE["ink_soft"], PALETTE["gold"], align="center")
             self.blit_to_screen()
             return
@@ -1563,7 +1599,27 @@ class Game:
             veil.fill((16, 14, 22, min(255, int(self.fade_alpha))))
             s.blit(veil, (0, 0))
 
+        # 窗口失去键盘焦点时的提示（此时按键收不到，必须告诉玩家）
+        if not self.input.focused:
+            self.draw_focus_hint(s)
+
         self.blit_to_screen()
+
+    def draw_focus_hint(self, s: pygame.Surface) -> None:
+        """窗口失去焦点提示：告诉玩家为什么按了没反应。"""
+        veil = pygame.Surface((BASE_W, BASE_H), pygame.SRCALPHA)
+        veil.fill((14, 12, 20, 96))
+        s.blit(veil, (0, 0))
+        w, h = 300, 54
+        panel = pygame.Surface((w, h), pygame.SRCALPHA)
+        panel.fill((245, 241, 233, 235))
+        pygame.draw.rect(panel, PALETTE["ink"], panel.get_rect(), 1)
+        s.blit(panel, ((BASE_W - w) // 2, (BASE_H - h) // 2))
+        draw_mixed(s, "窗口失去焦点", (BASE_W // 2, BASE_H // 2 - 8), 15,
+                   PALETTE["ink"], PALETTE["gold"], align="center")
+        draw_mixed(s, "点击窗口即可恢复操作 · Click to focus",
+                   (BASE_W // 2, BASE_H // 2 + 14), 11,
+                   PALETTE["ink_soft"], PALETTE["gold"], align="center")
 
     # ------------------------------------------------------------------
     def _render_panel(self, s: pygame.Surface) -> None:

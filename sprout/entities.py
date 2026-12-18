@@ -173,6 +173,9 @@ class Player(Entity):
         }
         # 当前季节，由 Game 每帧同步，用于播种季节校验
         self.clock_season = "spring"
+        # 移动速度（像素/秒），由 Game 每帧按加速度平滑逼近目标值
+        self.vx = 0.0
+        self.vy = 0.0
         self.palette = {
             "hair": (72, 52, 44), "skin": (240, 206, 178),
             "top": (108, 138, 156), "bottom": (74, 68, 82),

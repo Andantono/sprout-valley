@@ -115,7 +115,33 @@ def run(report_path: str) -> int:
         else:
             note("map_switching", True, "farm/town/wild/mine 均可渲染")
 
-        # --- 7. 存档往返 ---
+        # --- 7. 操控可用性：模拟按键，验证角色能移动 ---
+        try:
+            class _DeadKeys:
+                def __getitem__(self, k):
+                    return False
+
+            orig_get = pygame.key.get_pressed
+            pygame.key.get_pressed = lambda: _DeadKeys()
+            try:
+                game.player.vx = game.player.vy = 0.0
+                x0 = game.player.x
+                pygame.event.post(pygame.event.Event(
+                    pygame.KEYDOWN, key=pygame.K_d, mod=0))
+                for _ in range(60):
+                    game.handle_events()
+                    game.update(1 / 60)
+                pygame.event.post(pygame.event.Event(
+                    pygame.KEYUP, key=pygame.K_d, mod=0))
+                moved = game.player.x - x0
+                note("controls_move", moved > 20.0,
+                     f"SDL 状态失效时按 D 60 帧位移 {moved:.1f}px")
+            finally:
+                pygame.key.get_pressed = orig_get
+        except Exception as exc:
+            note("controls_move", False, str(exc))
+
+        # --- 8. 存档往返 ---
         # 用独立槽位 99，绝不碰玩家的 0~9 号存档
         probe_slot = 99
         try:

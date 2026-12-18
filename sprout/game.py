@@ -17,6 +17,7 @@ import pygame
 
 from . import art, config, ui
 from .config import (
+    AUDIO_DIR,
     BASE_H,
     BASE_W,
     CROPS,
@@ -113,13 +114,13 @@ class Audio:
         except Exception:
             self.enabled = False
             return
-        from .config import AUDIO_DIR
-        for fn in os.listdir(AUDIO_DIR):
+        from .config import AUDIO_DIR as _AUDIO_DIR
+        for fn in os.listdir(_AUDIO_DIR):
             if not fn.endswith(".wav"):
                 continue
             key = fn[4:-4]
             try:
-                snd = pygame.mixer.Sound(os.path.join(AUDIO_DIR, fn))
+                snd = pygame.mixer.Sound(os.path.join(_AUDIO_DIR, fn))
                 snd.set_volume(self.sfx_volume)
                 self.sounds[key] = snd
             except Exception:
@@ -145,8 +146,7 @@ class Audio:
         self.current_bgm = name
         try:
             pygame.mixer.music.load(
-                os.path.join(os.path.dirname(os.path.dirname(__file__)),
-                             "assets", "audio", f"bgm_{name}.wav"))
+                os.path.join(AUDIO_DIR, f"bgm_{name}.wav"))
             pygame.mixer.music.set_volume(self.music_volume)
             pygame.mixer.music.play(loops=-1, fade_ms=900)
         except Exception:
@@ -298,6 +298,13 @@ class Game:
         self.screen = pygame.display.set_mode((config.BASE_W, config.BASE_H),
                                               pygame.RESIZABLE)
         pygame.display.set_caption(f"{TITLE} · {TITLE_EN}")
+        # 窗口 / 任务栏图标（打包后从包内读取）
+        try:
+            icon_path = os.path.join(config.ASSET_DIR, "icon.png")
+            if os.path.exists(icon_path):
+                pygame.display.set_icon(pygame.image.load(icon_path))
+        except Exception:
+            pass
         self.canvas = pygame.Surface((config.BASE_W, config.BASE_H)).convert()
         self.clock = pygame.time.Clock()
 

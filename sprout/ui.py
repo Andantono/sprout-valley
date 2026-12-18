@@ -19,6 +19,7 @@ from .config import (
     BASE_H,
     BASE_W,
     CROPS,
+    FONT_DIR,
     ITEMS,
     PALETTE,
     TILE,
@@ -36,8 +37,7 @@ Color = Tuple[int, int, int]
 # --------------------------------------------------------------------------
 # 优先级：项目内 -> 系统衬线中文字体 -> 英文衬线
 CJK_FONT_CANDIDATES = [
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                 "assets", "fonts", "NotoSerifSC-VF.ttf"),
+    os.path.join(FONT_DIR, "NotoSerifSC-VF.ttf"),
     "C:/Windows/Fonts/NotoSerifSC-VF.ttf",
     "C:/Windows/Fonts/simsun.ttc",
     "C:/Windows/Fonts/simfang.ttf",

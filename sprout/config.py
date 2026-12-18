@@ -14,13 +14,26 @@ Sprout Valley · 核心常量与配置
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
 # --------------------------------------------------------------------------
 # 路径
 # --------------------------------------------------------------------------
-PKG_DIR = os.path.dirname(os.path.abspath(__file__))
+# 资源定位统一走这里，这样源码运行与 PyInstaller 打包后行为一致：
+#   * 源码运行 —— 资源在 <项目>/sprout/assets
+#   * 单文件 EXE —— 资源被解包到 sys._MEIPASS/sprout/assets
+# 存档永远放在用户目录，绝不写进程序包内。
+def resource_dir() -> str:
+    """返回 sprout 包所在目录（源码树 / 解包临时目录）。"""
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+        return os.path.join(base, "sprout")
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+PKG_DIR = resource_dir()
 ROOT_DIR = os.path.dirname(PKG_DIR)
 ASSET_DIR = os.path.join(PKG_DIR, "assets")
 SPRITE_DIR = os.path.join(ASSET_DIR, "sprites")
@@ -28,8 +41,12 @@ AUDIO_DIR = os.path.join(ASSET_DIR, "audio")
 FONT_DIR = os.path.join(ASSET_DIR, "fonts")
 SAVE_DIR = os.path.join(os.path.expanduser("~"), ".sprout_valley")
 
-for _d in (ASSET_DIR, SPRITE_DIR, AUDIO_DIR, FONT_DIR, SAVE_DIR):
-    os.makedirs(_d, exist_ok=True)
+# 存档目录必须在用户目录下，任何时候都要建。
+os.makedirs(SAVE_DIR, exist_ok=True)
+if not getattr(sys, "frozen", False):
+    # 源码模式下才创建资源目录（打包后目录已在包内，无需也不该写入）
+    for _d in (ASSET_DIR, SPRITE_DIR, AUDIO_DIR, FONT_DIR):
+        os.makedirs(_d, exist_ok=True)
 
 # --------------------------------------------------------------------------
 # 显示参数

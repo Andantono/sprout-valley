@@ -35,6 +35,13 @@
 
 ## 快速开始 / Quick Start
 
+### 方式一：直接玩（推荐，无需安装任何东西）
+
+下载仓库里的 **`穗谷镇.exe`**，双击即可运行。存档写在
+`%USERPROFILE%\.sprout_valley\`，与程序目录无关。
+
+### 方式二：从源码运行
+
 ```bash
 # 1. 安装依赖
 pip install -r requirements.txt
@@ -42,8 +49,6 @@ pip install -r requirements.txt
 # 2. 运行
 python main.py
 ```
-
-Windows 用户可直接双击 `run_game.bat`。
 
 首次运行会自动生成音频素材（约 10 秒）。
 
@@ -95,9 +100,9 @@ Windows 用户可直接双击 `run_game.bat`。
 
 ```
 sprout-valley/
-├── main.py                  # 启动入口
-├── run_game.bat             # Windows 一键启动
-├── sync.bat                 # 同步到 GitHub（本地改 → 云端跟着改）
+├── main.py                  # 启动入口（含 EXE 崩溃兜底与 --verify 自检）
+├── sprout_valley.spec       # PyInstaller 打包配置
+├── version_info.txt         # EXE 的 Windows 版本信息
 ├── requirements.txt
 ├── sprout/
 │   ├── config.py            # 全局配置：调色板、物品表、作物表、NPC 定义
@@ -112,13 +117,50 @@ sprout-valley/
 │   ├── codex.py             # 图鉴：7 大类收集进度
 │   ├── schedule.py          # NPC 日程、制作系统
 │   ├── ui.py                # 中英混排衬线体 UI 框架
+│   ├── verify.py            # 打包自检：资源 / 渲染 / 存档全流程体检
 │   └── game.py              # 主循环与状态机
 ├── tools/
 │   ├── selftest.py          # 93 项单元自检
 │   ├── integration_test.py  # 35 项端到端集成测试
 │   ├── ui_regression_test.py # 28 项 UI 与存档回归测试
+│   ├── build_exe.py         # 一键打包 EXE + 自检 + 部署到桌面
+│   ├── make_icon.py         # 代码生成应用图标（PNG + 多尺寸 ICO）
 │   └── screenshot.py        # 批量生成截图
-└── sprout/assets/audio/     # 生成的 BGM 与音效（34 个 WAV）
+└── sprout/assets/audio/     # 生成的 BGM 与音效（40 个 WAV）
+```
+
+---
+
+## 打包成 EXE / Build a Windows Executable
+
+```bash
+# 一键完成：装依赖 → 生成图标 → 打包 → 在 EXE 内部自检 → 复制到桌面
+python tools/build_exe.py
+```
+
+产物是 **单文件** `dist/穗谷镇.exe`（约 22 MB），双击即玩，目标机器
+**不需要安装 Python**。
+
+打包过程中的几个关键处理：
+
+| 问题 | 处理方式 |
+|---|---|
+| 资源路径在打包后会错位 | `sprout.config.resource_dir()` 统一判断 `sys._MEIPASS`，源码与 EXE 走同一套路径 |
+| 存档不能写进程序目录 | 存档固定在 `%USERPROFILE%\.sprout_valley\`，与程序位置解耦 |
+| 无控制台窗口时崩溃会静默 | 入口捕获异常，写 `crash.log` 并弹 Windows MessageBox |
+| 窗口 / 任务栏没有图标 | `tools/make_icon.py` 用调色板代码绘制幼苗图标，导出多尺寸 ICO |
+| 打包后资源是否真的可用 | `sprout/verify.py` 在 **EXE 内部**跑一遍资源 / 渲染 / 存档体检 |
+
+也可以手动调用 PyInstaller：
+
+```bash
+pyinstaller --noconfirm --clean sprout_valley.spec
+```
+
+打包自检（EXE 内部执行，产出一份 JSON 报告）：
+
+```bash
+dist/穗谷镇.exe --verify
 ```
 
 ---
